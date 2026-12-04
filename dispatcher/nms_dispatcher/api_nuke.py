@@ -6,8 +6,9 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
+from . import __version__
 from . import scheduling as sch
 from .context import Context, get_ctx, iso, parse_iso
 from .models import Job, Pool, Task, TaskAttempt, Worker, WorkerPool
@@ -47,9 +48,37 @@ def _workers_by_id(s, ids: set) -> dict[str, Worker]:
     return {w.id: w for w in s.scalars(select(Worker).where(Worker.id.in_(ids)))}
 
 
+@router.get("/ping")
+def ping(ctx: Context = Depends(get_ctx)):
+    """送出面板顯示 Farm 狀態用：在線／閒置的 Worker 數、排隊與執行中的 task 數。"""
+    with ctx.db.read() as s:
+        workers = s.scalars(select(Worker).where(Worker.status == "online", Worker.mode == "active")).all()
+        busy = set(
+            s.scalars(select(Task.lease_worker_id).where(Task.status.in_(sch.ACTIVE_STATES)))
+        )
+        queued = s.scalar(select(func.count()).select_from(Task).where(Task.status == sch.QUEUED)) or 0
+    return {
+        "ok": True,
+        "service": "nukomfyms-dispatcher",
+        "version": __version__,
+        "server_time": iso(ctx.now()),
+        "workers_online": len(workers),
+        "workers_idle": sum(1 for w in workers if w.id not in busy),
+        "tasks_queued": queued,
+        "tasks_running": len(busy),
+    }
+
+
 @router.get("/object_info")
 def object_info(ctx: Context = Depends(get_ctx)):
     return ctx.merged_object_info()
+
+
+@router.get("/object_info/{node_type}")
+def object_info_one(node_type: str, ctx: Context = Depends(get_ctx)):
+    """跟 ComfyUI 的 `/object_info/{type}` 同格式（上游 fetch_object_info 的備援路徑）。"""
+    info = ctx.merged_object_info().get(node_type)
+    return {node_type: info} if info is not None else {}
 
 
 @router.post("/jobs", status_code=201)
@@ -208,6 +237,16 @@ def set_priority(job_id: str, body: PriorityIn, ctx: Context = Depends(get_ctx))
         job.updated_at = now
         s.execute(update(Task).where(Task.job_id == job_id).values(priority=body.priority, updated_at=now))
         return _job_with_tasks(s, job)
+
+
+@router.get("/tasks")
+def list_tasks(prompt_ids: str = Query(..., min_length=1), ctx: Context = Depends(get_ctx)):
+    """依 prompt_id 查 task（逗號分隔，最多 200 個）。Nuke 用來同步本機紀錄、判斷輸入快取是否還在用。"""
+    ids = [p for p in prompt_ids.split(",") if p][:200]
+    with ctx.db.read() as s:
+        tasks = s.scalars(select(Task).where(Task.prompt_id.in_(ids))).all()
+        workers = _workers_by_id(s, {t.lease_worker_id for t in tasks if t.lease_worker_id})
+        return {"tasks": [task_dict(t, workers.get(t.lease_worker_id)) for t in tasks]}
 
 
 @router.get("/tasks/{task_id}")

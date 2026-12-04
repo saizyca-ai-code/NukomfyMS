@@ -244,3 +244,50 @@ def test_concurrent_lease_no_double_assignment(h):
         results = list(ex.map(lambda w: w.lease(), ws))
     got = [r["task_id"] for r in results if r]
     assert len(got) == 6 and len(set(got)) == 6
+
+
+def test_ping_summary(h):
+    w = h.worker()
+    w.register()
+    h.submit("a")
+    h.clock.advance(1)
+    h.submit("b")
+    p = h.client.get("/api/v1/ping").json()
+    assert p["workers_online"] == 1 and p["workers_idle"] == 1 and p["tasks_queued"] >= 2
+    w.lease()
+    p = h.client.get("/api/v1/ping").json()
+    assert p["workers_idle"] == 0 and p["tasks_running"] == 1
+
+
+def test_tasks_by_prompt_id(h):
+    job = h.submit("x").json()
+    pid = job["tasks"][0]["prompt_id"]
+    r = h.client.get("/api/v1/tasks", params={"prompt_ids": f"{pid},nope"}).json()
+    assert [t["prompt_id"] for t in r["tasks"]] == [pid]
+    assert r["tasks"][0]["status"] == "queued"
+
+
+def test_object_info_one(h):
+    w = h.worker()
+    w.register()
+    r = h.client.get("/api/v1/object_info/KSampler").json()
+    assert "KSampler" in r
+    assert h.client.get("/api/v1/object_info/Nope").json() == {}
+
+
+def test_object_info_not_cached_before_blob_upload(h):
+    """inventory 先到、blob 晚到：中間被查詢不能把空結果快取住。"""
+    import gzip as _gz
+    import hashlib as _hl
+    import json as _js
+    w = h.worker(nodes=("KSampler",))
+    w.register()
+    oi = {"NukomfyRead": {"input": {}}}
+    raw = _js.dumps(oi).encode()
+    digest = _hl.sha256(raw).hexdigest()
+    r = h.client.post("/worker/v1/inventory", json={"node_types": ["NukomfyRead"], "object_info_hash": digest},
+                      headers=w.headers)
+    assert r.json()["object_info_needed"]
+    assert "NukomfyRead" not in h.client.get("/api/v1/object_info").json()
+    h.client.put(f"/worker/v1/object_info/{digest}", content=_gz.compress(raw), headers=w.headers)
+    assert "NukomfyRead" in h.client.get("/api/v1/object_info").json()

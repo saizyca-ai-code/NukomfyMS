@@ -61,8 +61,4 @@ def create_app(settings: Settings | None = None, ctx: Context | None = None, run
     app.include_router(worker_router)
     app.include_router(admin_router)
 
-    @app.get("/api/v1/ping")
-    def ping():
-        return {"ok": True, "service": "nukomfyms-dispatcher", "version": __version__}
-
     return app

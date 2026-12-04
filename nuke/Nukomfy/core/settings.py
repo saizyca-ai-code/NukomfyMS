@@ -1,4 +1,5 @@
 """Plugin settings singleton with attribute dispatch and admin overrides."""
+# Modified by NukomfyMS: 新增 Farm 設定鍵（Dispatcher 網址、只能送 Farm、預設優先權）
 
 import json
 import logging
@@ -127,6 +128,11 @@ _DEFAULTS = {
     'disable_local_workflows': False,
     'lock_shared_folders': False,
     'lock_machines': False,
+    # NukomfyMS（docs/DESIGN.md §9）：Dispatcher 網址，空字串 = 不使用 Farm。
+    # farm_only 由管理者在 settings_overrides 鎖定，送出時只能選 Farm（N16）。
+    'farm_dispatcher_url': '',
+    'farm_only': False,
+    'farm_default_priority': 50,
 }
 
 
@@ -173,6 +179,9 @@ _COERCE = {
     'gizmo_name_prefix': bool,
     'gizmo_disable_group_view': bool,
     'batch_warning_threshold': int,
+    'farm_dispatcher_url': str,
+    'farm_only': bool,
+    'farm_default_priority': int,
     'library_grid_show_version': bool,
     'library_grid_show_author': bool,
     'library_grid_show_description': bool,

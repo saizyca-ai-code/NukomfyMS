@@ -1,4 +1,5 @@
 """Tabbed settings dialog: Paths, Machines, Jobs, Interface."""
+# Modified by NukomfyMS: Jobs 分頁加入 Farm 設定（Dispatcher 網址、預設優先權）
 
 import logging
 import os
@@ -1723,6 +1724,7 @@ class _UITab(QtWidgets.QWidget):
 _JOB_SETTING_KEYS = (
     'history_limit', 'local_history_max_entries', 'auto_refresh_enabled',
     'auto_refresh_interval', 'lost_job_timeout_days', 'batch_warning_threshold',
+    'farm_dispatcher_url', 'farm_default_priority',  # NukomfyMS
 )
 
 
@@ -1865,6 +1867,11 @@ class _JobsTab(QtWidgets.QWidget):
                  self._batch_warn_edit, 'batch_warning_threshold', unit='jobs')
 
         root.addWidget(submit_grp)
+
+        # NukomfyMS：Farm（Dispatcher）
+        from Nukomfy.gui.farm_settings import add_farm_group
+        self._farm_url_edit, self._farm_prio_edit = add_farm_group(
+            root, _group, _setting)
         root.addStretch(1)
 
         # Reset to defaults - restores every field on this tab to the
@@ -1927,6 +1934,8 @@ class _JobsTab(QtWidgets.QWidget):
             and not settings.is_locked('auto_refresh_interval'))
         self._lost_edit.setText(str(settings.lost_job_timeout_days))
         self._batch_warn_edit.setText(str(settings.batch_warning_threshold))
+        self._farm_url_edit.setText(settings.farm_dispatcher_url or '')
+        self._farm_prio_edit.setText(str(settings.farm_default_priority))
 
 
 # ---------------------------------------------------------------------------

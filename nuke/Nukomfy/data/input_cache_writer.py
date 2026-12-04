@@ -24,6 +24,7 @@ Sentinel schema v5 (`.nukomfy_input_cache.json`):
     (metadata-resolved, so a time-remap anywhere in the chain is honoured)),
     file_pattern, created_utc, last_used_utc, writing, in_use
 """
+# Modified by NukomfyMS: Farm job 的輸入快取是否還在用改問 Dispatcher
 
 import contextlib
 import datetime
@@ -951,6 +952,14 @@ def _is_job_alive_or_unreachable(machine_url, prompt_id):
     False only when the machine is reachable AND the job is definitively
     not there OR is in a terminal state (completed/failed/cancelled).
     """
+    # NukomfyMS: Farm 的 job 改問 Dispatcher
+    try:
+        from Nukomfy.farm import target as _farm_target
+        if _farm_target.is_farm_url(machine_url):
+            from Nukomfy.farm.sync import prompt_alive_or_unreachable
+            return prompt_alive_or_unreachable(prompt_id)
+    except Exception:
+        return True  # Conservative
     try:
         from Nukomfy.client.comfy_api import fetch_job_status
     except Exception:

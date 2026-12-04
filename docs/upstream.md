@@ -21,4 +21,8 @@
 
 | 檔案 | 修改目的 | issue |
 |---|---|---|
-| （尚無） | | |
+| `nuke/Nukomfy/core/settings.py` | 新增 Farm 設定鍵（`farm_dispatcher_url`、`farm_only`、`farm_default_priority`） | M2 |
+| `nuke/Nukomfy/gui/submit_panel.py` | 送出目標可選 Farm：Target 列、Farm 虛擬機器、進行中比對／取消改問 Dispatcher、batch 收集後一次送出 | M2 |
+| `nuke/Nukomfy/gui/render_queue_panel.py` | 加 Farm 分頁；送出後切到 Farm 分頁 | M2 |
+| `nuke/Nukomfy/gui/settings_panel.py` | Jobs 分頁加 Farm 區塊 | M2 |
+| `nuke/Nukomfy/data/input_cache_writer.py` | Farm job 的輸入快取是否還在用改問 Dispatcher | M2 |

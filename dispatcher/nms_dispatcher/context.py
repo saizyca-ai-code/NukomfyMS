@@ -40,13 +40,17 @@ class Context:
             if self._object_info_cache and self._object_info_cache[0] == hashes:
                 return self._object_info_cache[1]
             merged: dict[str, Any] = {}
+            complete = True
             for h in hashes:
                 blob = s.get(ObjectInfoBlob, h)
                 if blob is None:
+                    # inventory 先到、blob 還在上傳：這次不快取，否則同一組 hash 會一直回傳不完整的結果
+                    complete = False
                     continue
                 for k, v in json.loads(gzip.decompress(blob.content)).items():
                     merged.setdefault(k, v)
-        self._object_info_cache = (hashes, merged)
+        if complete:
+            self._object_info_cache = (hashes, merged)
         return merged
 
 

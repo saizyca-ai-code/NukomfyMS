@@ -257,6 +257,9 @@ id 一律是 uuid 字串，時間是 UTC ISO 8601 字串，`json` 欄位存 JSON
 | POST | `/tasks/{id}/cancel`、`/retry` | 單段操作 |
 | GET | `/workers` | Worker 清單與狀態（機器面板用） |
 | GET | `/pools` | pool 清單（送出面板選 pool 用） |
+| GET | `/ping` | 連線測試與 Farm 概況：`workers_online`、`workers_idle`、`tasks_queued`、`tasks_running`（送出面板顯示用） |
+| GET | `/object_info/{type}` | 同 ComfyUI 格式的單一節點（上游 `fetch_object_info` 的備援路徑） |
+| GET | `/tasks?prompt_ids=a,b` | 依 `prompt_id` 查 task（最多 200 個）：Nuke 同步本機紀錄、判斷輸入快取是否還在用 |
 
 即時狀態：Nuke 每 2～3 秒用 `updated_since` 輪詢（N13）。
 
@@ -400,6 +403,16 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 - 操作：取消、重試（失敗／取消的 task）、暫停／恢復。第一版不驗證身分，誰都能操作（N10）。
 - 調整優先權：送出後**誰都能改**（N11），Farm 佇列分頁直接編輯，不需要管理密碼。
 
+### 9.2.1 M2 實作紀錄（2026-12-04）
+
+- **程式位置**：新模組 `nuke/Nukomfy/farm/`（`api` Dispatcher client、`target` Farm 虛擬機器、`jobs` 純邏輯、`compat` 上游函式的 Farm 版、`sync` 本機紀錄同步）與 `gui/farm_submit.py`、`gui/farm_queue.py`、`gui/farm_settings.py`。上游檔案只做接線，清單見 `docs/upstream.md`。
+- **設定**：`farm_dispatcher_url`（空字串 = 不顯示 Farm）、`farm_only`（管理者在 settings_overrides 鎖定）、`farm_default_priority`。Settings > Jobs 有 Farm 區塊（網址、Test、預設優先權）。
+- **送出面板**：機器清單上方加「Target」列，選 Farm（預設）或「指定機器」；Farm 時可設優先權與 Pool，並顯示在線／閒置算圖機與排隊數。`farm_only` 時機器清單隱藏。沒有算圖機在線時無法檢查節點，擋下送出並說明。
+- **Farm 虛擬機器**：`url = <Dispatcher>/api/v1`，上游的 `fetch_object_info(m.url)` 直接可用；本機紀錄與輸入快取 in-use 的 `machine_url` 也是這個值，以結尾 `/api/v1` 辨識。
+- **本機紀錄**：上游的 SQLite schema 沒有遷移機制，所以**不另存 farm job id**，需要時用 `GET /tasks?prompt_ids=` 反查。Farm 分頁輪詢時約每 10 秒把已結束的 task 寫回本機紀錄（My Jobs 的 History、Read Outputs 用）。
+- **已知限制**：My Jobs 的 Active 對 Farm job 顯示「awaiting」（上游的即時狀態來自機器輪詢），即時狀態與操作請看 Farm 分頁；Farm job 的輸入快取，Dispatcher 查不到時一律視為還在使用（保守，交給快取 TTL 清理）。
+- **介面文字**：沿用上游的英文。
+
 ### 9.3 M2 測試方式
 
 - Nuke 端純邏輯（組 Farm job、重複檢查的比對）寫自動測試，不需要 Nuke。
@@ -445,3 +458,4 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 
 - **M1（2026-12-04）**：Dispatcher（`dispatcher/`）與 Worker（`worker/`）完成，涵蓋 §7.1–7.5、§8.1–8.4。驗證：Dispatcher 32 個自動測試；Worker 6 個整合測試（真的 Dispatcher ＋ 假 ComfyUI：完成、失敗重試與排除、取消、換啟動參數與失敗退回、失聯重排給另一台、ComfyUI 當掉重啟）；本機真的 ComfyUI 實跑（managed 模式、送 3 段 job 完成、`prompt_id` 與 `extra_data` 原封不動送進 ComfyUI、執行中砍掉 Worker 後 lease 過期重排、Worker 重啟後接手完成）。
   - 尚未做（依里程碑）：錯誤細分（`oom`、`missing_node`、`missing_model`、`timeout`，M4）、機器面板（M4）、Nuke 端（M2）、開機自動啟動與正式部署（M5）。
+- **M2（2026-12-04，待驗收）**：Nuke 端送出到 Farm 與 Farm 佇列分頁（§9.2.1）。驗證：Dispatcher 35 個自動測試；Nuke 端 15 個自動測試（`nuke/tests`，真的 Dispatcher：送出、重複送出、進行中比對、取消並等待、優先權、本機紀錄同步、輸入快取判斷）；Nuke 16 的 Python／PySide6 實跑（載入所有改過的模組、Farm 列與 Farm 分頁對真的 Dispatcher ＋ ComfyUI 跑完一個 2 段 job）。從 gizmo 按 Submit 的完整流程待使用者在 Nuke 介面驗收。
