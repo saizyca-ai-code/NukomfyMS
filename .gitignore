@@ -1,0 +1,18 @@
+# 本機暫存
+_temp/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# 環境設定與本機資料
+.env
+*.db
+*.db-wal
+*.db-shm
+
+# 編輯器
+.vscode/
+.idea/
