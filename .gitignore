@@ -22,3 +22,6 @@ worker/worker.yaml
 worker/data/
 dispatcher/dispatcher.toml
 dispatcher/data/
+
+# 安裝用版本（tools/build_dist.py 產生）
+dist/

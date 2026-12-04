@@ -48,6 +48,11 @@ NukomfyMS 保留 Nukomfy 的使用方式（Library、gizmo、共用資料夾、R
 | N18 | 重複送出與輸出覆寫檢查（Q10） | 沿用上游的判斷與對話框，只把資料來源換掉：「同一個 gizmo 還有沒有在跑的 job」改查 Dispatcher（我的、未結束的 job，比對 `metadata` 的 nk 檔與 node 名稱），「取消執行中的」改呼叫 Dispatcher；輸出覆寫檢查本來就是 Nuke 直接掃共享磁碟，不變。細節見 9.1 |
 | N19 | Nuke 版本（Q8） | 以 **Nuke 16** 為主要測試版本（Python 3.11、PySide6），之後盡量讓合成師都用 16 以上。上游支援 14.1+，Nuke 端新程式仍避開 3.10 以上才有的語法（例如 `match`），維持與上游相同的相容範圍 |
 | N20 | 分段細節（Q6） | **TD 設定、合成師送出時可改**：Add Workflow 標記「可分段」與預設段長（存 `metadata.json`，預設不可分段），送 Farm 時送出面板顯示段長，可改，設 0 就不切。**第一版不做前後重疊（handles）**，需要前後影格的模型標成不可分段。**多條序列輸入影格數不同時不切**，整段一個 task 並提示原因；單張輸入每段都帶同一張。本機紀錄**每段一筆**（同上游一個 prompt 一筆）。各段用同一組 seed。細節見 §6 |
+| N21 | 算圖機管理介面的位置 | Render Manager 的 **Farm 分頁分成「Jobs」與「Render Nodes」兩個子分頁**：Farm 的東西集中一處，不動上游的機器清單。合成師也看得到算圖機狀態，管理操作才需要密碼 |
+| N22 | Nuke 端的管理密碼 | **第一次做管理操作時詢問，記在記憶體到關 Nuke**，不寫進任何檔案（同上游每台機器管理密碼的做法）。密碼錯誤時清掉重問 |
+| N23 | 逾時 | **第一版不做自動逾時**：卡住的 task 由人在 Farm 分頁取消或重試。§7 的 `timeout` 分類延後 |
+| N24 | Suite 與 Dispatcher 重疊的管理功能（Q5） | **由 Dispatcher 統一管理**：Worker 管的機器上，Suite 的可用狀態、重啟、每台管理密碼停用，改在 Render Nodes 操作（排空／停用、重啟 ComfyUI）。直接送機器（N16）仍可用，只是那台的管理功能交給 Dispatcher。做法見 §9.4 |
+| N25 | 安裝用的版本放 `dist/` | 使用者要裝到算圖機與合成師電腦的版本，由 `tools/build_dist.py` 從 repo 組出 `dist/`（不進 git），一眼看得出哪份是正式要用的。上游原始碼只留在 `main` 的第一個 commit 比對用，不另外放副本 |
 
 ---
 
@@ -158,7 +163,7 @@ ComfyUI + comfyui_suite（fork）── NukomfyRead／NukomfyWrite 讀寫共用�
 
 - **資料模型**：Job 1:n Task。Task 狀態參考 ComfyFarm：`queued → assigned → running → completed`，另有 `failed`、`canceled`、`suspended`；沒有上傳階段。
 - **排程**（參考 ComfyFarm 的 lease 設計）：Worker 有空 slot 時 `lease`，Dispatcher 在交易中挑第一個符合條件的 task（節點相容、未被排除、Worker 為 active），lease 60 秒，心跳延長，過期收回重排。排序：pool 順序 → 優先權 → 排隊先後（範圍見 N9）。
-- **錯誤分類與重試**（參考 ComfyFarm）：`oom` 釋放記憶體後換台重試、`missing_node`／`missing_model` 標記不相容換台、`timeout` 中斷後重試一次、`worker_lost`／`comfy_crash` 重排、同一 task 在同一台失敗 2 次就排除該台、`preempted`（管理者強制中斷）重排且不算次數。
+- **錯誤分類與重試**（參考 ComfyFarm）：`oom` 釋放記憶體後換台重試、`missing_node`／`missing_model` 標記不相容換台、`worker_lost`／`comfy_crash` 重排、同一 task 在同一台失敗 2 次就排除該台、`preempted`（管理者強制中斷）重排且不算次數。
 - **API**：見 7.4（Nuke）、7.5（管理）、8.2（Worker）。
 - 技術堆疊與資料庫見 N7；身分驗證見 N10。
 
@@ -432,6 +437,22 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 - 本機實跑：測試用 ComfyUI 裝上 `comfyui_suite`，以 managed Worker 接本機 Dispatcher；Nuke 16 送出，確認 Farm 佇列、Read Output。
 - 做到 Nuke 裡看得到 Farm 佇列時，開驗收 issue 請使用者測。
 
+### 9.4 M4：算圖機管理、錯誤重試（N21–N25）
+
+- **Render Nodes 子分頁**（Farm 分頁內）：每台 Worker 一列：名稱、狀態（online／offline）、模式（active／draining／disabled）、ComfyUI 狀態、目前的 task、GPU／VRAM、Pool、版本、啟動參數錯誤。輪詢 `GET /workers`，只在看得到時輪詢（同 Jobs）。
+- **管理操作**（帶管理密碼，N22）：切換模式（Activate／Drain／Disable）、ComfyUI（Start／Stop／Restart／Free memory；attach 模式只有 Free memory）、移除離線的 Worker、設定 Worker 的 Pool（順序即優先順序）、Pool 的新增／改名／刪除、啟動參數（共用預設與單台覆寫的編輯、合併後命令列預覽、立刻套用）。
+- **Jobs 子分頁**：已結束的 task 也顯示是哪台算的（Dispatcher 的 task 回傳加上最後一次 attempt 的 Worker）。
+- **錯誤細分**（Worker 判斷、Dispatcher 依類別處理）：
+  - `oom`（ComfyUI 回報記憶體不足）：Worker 先請 ComfyUI 釋放記憶體，task 重新排隊並排除這台（換台重試），算一次失敗。
+  - `missing_node`（prompt 驗證找不到節點類別）、`missing_model`（模型清單裡沒有指定的檔案）：排除這台、重新排隊，不算失敗次數；Worker 同時重新回報 inventory。所有 Worker 都被排除時 task 失敗，錯誤訊息寫明缺什麼。
+  - 其他 prompt 驗證錯誤：`invalid_input`，不重試（同 M1）。
+- **Suite 交給 Dispatcher 管（N24）**：Worker 以 managed 模式啟動 ComfyUI 時加環境變數 `NUKOMFYMS_WORKER=<worker 名稱>`（attach 模式由管理者自己在 ComfyUI 的啟動環境設定）。Suite 看到這個變數時：可用狀態固定為可用、重啟與管理密碼相關的 API 回 409 並說明「由 NukomfyMS Farm 管理」，ping 回應多 `farm_worker` 欄位；Nuke 上游的機器清單看到這個欄位時，可用狀態與重啟的按鈕停用並提示到 Render Nodes 操作。
+- **`dist/`（N25）**：`tools/build_dist.py` 產生
+  - `dist/render-node/NukomfyMS-Worker/`（Worker、`start_worker.bat`、`worker.example.yaml`）與 `dist/render-node/ComfyUI-Nukomfy-Suite/`
+  - `dist/nuke/Nukomfy/`（Nuke 外掛）
+  - `dist/dispatcher/`（Dispatcher 與設定範例）
+  - `dist/README.md`：各自裝到哪裡、版本與 commit
+
 ---
 
 ## 10. 待決定事項
@@ -442,7 +463,7 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 | Q2 | ~~混合作業系統的路徑轉換~~ | 已決定，見 N8 |
 | Q3 | ~~Dispatcher 技術堆疊與資料庫~~ | 已決定，見 N7 |
 | Q4 | ~~身分驗證~~ | 已決定，見 N10 |
-| Q5 | Suite 既有功能與 Dispatcher 重疊 | 可用狀態、重啟、每台的管理密碼：保留、改由 Dispatcher 統一，或停用 |
+| Q5 | ~~Suite 既有功能與 Dispatcher 重疊~~ | 已決定，見 N24 |
 | Q6 | ~~分段細節~~ | 已決定，見 N20 |
 | Q7 | ~~第一版的排程功能範圍~~ | 已決定，見 N9 |
 | Q8 | ~~Nuke 版本基準~~ | 已決定，見 N19 |
@@ -470,7 +491,7 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 ### 11.1 進度
 
 - **M1（2026-12-04）**：Dispatcher（`dispatcher/`）與 Worker（`worker/`）完成，涵蓋 §7.1–7.5、§8.1–8.4。驗證：Dispatcher 32 個自動測試；Worker 6 個整合測試（真的 Dispatcher ＋ 假 ComfyUI：完成、失敗重試與排除、取消、換啟動參數與失敗退回、失聯重排給另一台、ComfyUI 當掉重啟）；本機真的 ComfyUI 實跑（managed 模式、送 3 段 job 完成、`prompt_id` 與 `extra_data` 原封不動送進 ComfyUI、執行中砍掉 Worker 後 lease 過期重排、Worker 重啟後接手完成）。
-  - 尚未做（依里程碑）：錯誤細分（`oom`、`missing_node`、`missing_model`、`timeout`，M4）、機器面板（M4）、Nuke 端（M2）、開機自動啟動與正式部署（M5）。
+  - 尚未做（依里程碑）：錯誤細分（`oom`、`missing_node`、`missing_model`，M4；`timeout` 延後，N23）、機器面板（M4）、Nuke 端（M2）、開機自動啟動與正式部署（M5）。
 - **M2（2026-12-04，待驗收）**：Nuke 端送出到 Farm 與 Farm 佇列分頁（§9.2.1）。驗證：Dispatcher 35 個自動測試；Nuke 端 15 個自動測試（`nuke/tests`，真的 Dispatcher：送出、重複送出、進行中比對、取消並等待、優先權、本機紀錄同步、輸入快取判斷）；Nuke 16 的 Python／PySide6 實跑（載入所有改過的模組、Farm 列與 Farm 分頁對真的 Dispatcher ＋ ComfyUI 跑完一個 2 段 job）。從 gizmo 按 Submit 的完整流程待使用者在 Nuke 介面驗收。
 
 - **M3（2026-12-04）**：影格分段（§6.1）。驗證：Nuke 端 22 個自動測試（新增 7 個分段測試）；Nuke 16 實跑：開使用者的測試 .nk，走真的送出面板流程送 124 格、段長 30，產生 5 個 task，兩台 Worker（本機兩個 ComfyUI）同時算，輸出 1–124 格完整、本機紀錄每段一筆且範圍正確；Add Workflow 的 Farm 區塊讀寫正確。多台實機測試待使用者有第二台算圖機時再驗。
