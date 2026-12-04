@@ -16,3 +16,9 @@ __pycache__/
 # 編輯器
 .vscode/
 .idea/
+
+# 各元件的本機設定與資料
+worker/worker.yaml
+worker/data/
+dispatcher/dispatcher.toml
+dispatcher/data/

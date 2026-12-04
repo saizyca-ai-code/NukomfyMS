@@ -1,0 +1,37 @@
+# NukomfyMS Worker 設定範例（docs/DESIGN.md §8.1）
+# 複製成 worker.yaml 後修改。相對路徑一律以這個檔案所在的資料夾為準。
+#
+# 預設的資料夾配置（ComfyUI 攜帶版）：
+#   ComfyUI_windows_portable\
+#     python_embeded\
+#     ComfyUI\
+#     NukomfyMS-Worker\        ← 這個資料夾，worker.yaml 放在這裡
+#
+# ComfyUI 的啟動參數（port、--output-directory、--input-directory…）不寫在這裡，
+# 由管理者在 Dispatcher 設定（§8.4）；Worker 一律加上 --listen --disable-auto-launch --disable-assets。
+
+dispatcher_url: http://dispatcher.example.local:8700
+# 管理者用 `nms-dispatcher new-worker-token` 產生；也可以改設環境變數 NMS_WORKER_TOKEN
+worker_token: nms_wrk_xxxxxxxx
+# 省略時用電腦名稱；同一台開多個 Worker（多張顯卡）時每個要不同
+# name: render-01
+
+# log（logs\worker.log、logs\comfyui.log）與最後一次成功的啟動參數
+work_dir: ./data
+
+comfyui:
+  # managed：由 Worker 啟動 ComfyUI（建議）；當掉自動重啟，管理者可遠端啟動、停止、重啟、改參數。
+  #          改用這個模式後，不要再用原本的 run_nvidia_gpu.bat 另外開 ComfyUI（同一個 port 只能有一個）。
+  # attach：連到已經在執行的 ComfyUI，Worker 不能啟動、停止或改參數。
+  mode: managed
+  python: ../python_embeded/python.exe
+  main: ../ComfyUI/main.py
+  # 第一次啟動載入大量節點可能較久
+  startup_timeout_sec: 300
+
+  # 合成師的 Nuke 連得到的 ComfyUI 位址；省略時用 http://<電腦名稱>:<port>
+  # public_url: http://render-01.example.local:8188
+
+  # attach 模式只需要 url：
+  # mode: attach
+  # url: http://127.0.0.1:8188

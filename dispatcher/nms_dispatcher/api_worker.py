@@ -128,6 +128,7 @@ class InventoryIn(BaseModel):
     node_types: list[str]
     object_info_hash: str = ""
     comfyui_version: str = ""
+    comfyui_url: str = ""  # 套用新參數可能換了 port
 
 
 @router.post("/inventory")
@@ -137,6 +138,8 @@ def inventory(body: InventoryIn, worker_id: str = Depends(current_worker), ctx: 
         _apply_inventory(w, body.node_types, body.object_info_hash)
         if body.comfyui_version:
             w.comfyui_version = body.comfyui_version
+        if body.comfyui_url:
+            w.comfyui_url = body.comfyui_url
         needed = bool(body.object_info_hash) and s.get(ObjectInfoBlob, body.object_info_hash) is None
         return {"object_info_needed": needed}
 

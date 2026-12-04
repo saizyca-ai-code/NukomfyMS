@@ -403,3 +403,8 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 | M3 | 影格分段 | 可分段的 workflow 自動切段分給多台，結果是一條完整序列 |
 | M4 | 算圖機管理、錯誤重試 | Nuke 機器面板可看狀態、停用／排空、重啟 ComfyUI；各類錯誤依規則重試 |
 | M5 | 部署 | Dispatcher 與 Worker 在正式環境執行 |
+
+### 11.1 進度
+
+- **M1（2026-12-04）**：Dispatcher（`dispatcher/`）與 Worker（`worker/`）完成，涵蓋 §7.1–7.5、§8.1–8.4。驗證：Dispatcher 32 個自動測試；Worker 6 個整合測試（真的 Dispatcher ＋ 假 ComfyUI：完成、失敗重試與排除、取消、換啟動參數與失敗退回、失聯重排給另一台、ComfyUI 當掉重啟）；本機真的 ComfyUI 實跑（managed 模式、送 3 段 job 完成、`prompt_id` 與 `extra_data` 原封不動送進 ComfyUI、執行中砍掉 Worker 後 lease 過期重排、Worker 重啟後接手完成）。
+  - 尚未做（依里程碑）：錯誤細分（`oom`、`missing_node`、`missing_model`、`timeout`，M4）、機器面板（M4）、Nuke 端（M2）、開機自動啟動與正式部署（M5）。

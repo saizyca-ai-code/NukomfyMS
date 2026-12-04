@@ -47,7 +47,9 @@ def main(argv: list[str] | None = None) -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = Settings.load(args.config)
-    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="info")
+    # keep-alive 比 Worker 的心跳間隔長，連線可以重用
+    uvicorn.run(create_app(settings), host=settings.host, port=settings.port, log_level="info",
+                timeout_keep_alive=30)
 
 
 if __name__ == "__main__":
