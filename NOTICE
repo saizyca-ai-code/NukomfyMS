@@ -1,0 +1,21 @@
+NukomfyMS
+Fork of Nukomfy and ComfyUI-Nukomfy-Suite with a job dispatcher and render worker added.
+
+This product includes modified versions of:
+
+  Nukomfy
+  Copyright 2026 Francesco Lorussi
+  https://github.com/francescolorussi/Nukomfy
+  Licensed under the Apache License, Version 2.0 (see nuke/LICENSE, nuke/NOTICE)
+
+  ComfyUI-Nukomfy-Suite
+  Copyright 2026 Francesco Lorussi
+  https://github.com/francescolorussi/ComfyUI-Nukomfy-Suite
+  Licensed under the Apache License, Version 2.0 (see comfyui_suite/LICENSE, comfyui_suite/NOTICE)
+
+Nukomfy bundles the Material Icons font, Copyright Google LLC,
+licensed under the Apache License, Version 2.0
+(see nuke/Nukomfy/resources/icons/LICENSE).
+
+Modified files are marked with a "Modified by NukomfyMS" comment and listed
+in docs/upstream.md.
