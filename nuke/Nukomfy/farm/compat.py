@@ -110,3 +110,16 @@ def rollback_local(prompt_ids):
             clear_in_use_for_prompt(pid)
         except Exception:
             pass
+
+
+def suite_farm_worker(machine_url):
+    """這台 ComfyUI 是不是由 Farm 的 Worker 管理（Suite ping 的 `farm_worker`，N24）。
+
+    回傳 Worker 名稱；不是、或連不上時回傳空字串。
+    """
+    try:
+        from Nukomfy.client import manager_client
+        payload = manager_client.ping(machine_url, force=True) or {}
+    except Exception:
+        return ''
+    return str(payload.get('farm_worker') or '')

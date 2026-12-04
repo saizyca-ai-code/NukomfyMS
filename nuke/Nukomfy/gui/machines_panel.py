@@ -2,6 +2,7 @@
 
 Designed to be embedded as a tab inside SettingsPanel.
 """
+# Modified by NukomfyMS: Farm 管理的機器不從這裡重啟，改在 Render Nodes（docs/DESIGN.md N24）
 
 import logging
 
@@ -978,6 +979,16 @@ class MachinesTab(QtWidgets.QWidget):
         # the rest of the plugin's inline warnings (`make_warning_banner`).
         # The admin password gate stays clean - the warning belongs to
         # the *decision* moment, not to the credential moment.
+        # NukomfyMS：Farm 的 Worker 管的機器，重啟改在 Render Nodes 做（N24）
+        from Nukomfy.farm.compat import suite_farm_worker
+        fw = suite_farm_worker(m.url)
+        if fw:
+            self._rich_msgbox(
+                QtWidgets.QMessageBox.Information,
+                f'<b>{m.name}</b> is a Farm render node (<b>{fw}</b>).<br>'
+                f'Restart its ComfyUI from Render Manager &gt; Farm &gt; Render Nodes.').exec_()
+            return
+
         if not self._confirm_reboot(
                 m, unavailable=(probe.get('availability') == 'unavailable')):
             return

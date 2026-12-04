@@ -30,10 +30,13 @@ from .models import (
     WorkerPool,
 )
 
-# 不重試的錯誤（§7 錯誤分類；M1 只有這一種，其他細分在 M4）
+# 錯誤分類（§7、§9.4）
+# 不重試
 NON_RETRYABLE = {"invalid_input"}
-# 重新排隊但不算一次嘗試、也不排除該台（管理者強制中斷）
-NOT_COUNTED = {"preempted"}
+# 重新排隊但不算一次嘗試：管理者強制中斷；這台缺節點／模型（不是 task 的問題）
+NOT_COUNTED = {"preempted", "missing_node", "missing_model"}
+# 立刻排除這台、換台重試：記憶體不足、缺節點、缺模型
+EXCLUDE_NOW = {"oom", "missing_node", "missing_model"}
 
 
 def required_nodes(prompt: dict[str, Any]) -> list[str]:
@@ -230,7 +233,10 @@ def mark_failed(
 
     if code in NOT_COUNTED:
         task.attempt_count = max(0, task.attempt_count - 1)
-    elif worker_id:
+    if worker_id and code in EXCLUDE_NOW:
+        if worker_id not in task.excluded_worker_ids:
+            task.excluded_worker_ids = [*task.excluded_worker_ids, worker_id]
+    elif worker_id and code not in NOT_COUNTED:
         fails_here = s.scalars(
             select(TaskAttempt).where(
                 TaskAttempt.task_id == task.id,

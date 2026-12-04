@@ -41,10 +41,12 @@ class FarmServer:
         from nms_dispatcher.config import Settings
         from nms_dispatcher.context import Context
         from nms_dispatcher.db import Database
-        from nms_dispatcher.security import new_worker_token
+        from nms_dispatcher.security import hash_password, new_worker_token
 
         self.token, digest = new_worker_token()
-        settings = Settings(database_url=f"sqlite:///{tmp_path / 'farm.db'}", worker_token_hash=digest)
+        self.admin_password = "admin-pass"
+        settings = Settings(database_url=f"sqlite:///{tmp_path / 'farm.db'}", worker_token_hash=digest,
+                            admin_password_hash=hash_password(self.admin_password))
         db = Database(settings.database_url)
         db.create_all()
         self.ctx = Context(settings=settings, db=db)

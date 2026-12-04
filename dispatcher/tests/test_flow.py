@@ -291,3 +291,47 @@ def test_object_info_not_cached_before_blob_upload(h):
     assert "NukomfyRead" not in h.client.get("/api/v1/object_info").json()
     h.client.put(f"/worker/v1/object_info/{digest}", content=_gz.compress(raw), headers=w.headers)
     assert "NukomfyRead" in h.client.get("/api/v1/object_info").json()
+
+
+def test_oom_excludes_worker_and_counts(h):
+    a, b = h.worker("a"), h.worker("b")
+    a.register()
+    b.register()
+    h.submit()
+    got = a.lease()
+    r = a.post(f"/tasks/{got['task_id']}/fail", json={"error_code": "oom", "message": "CUDA out of memory"})
+    assert r.json()["status"] == "queued"
+    t = h.client.get(f"/api/v1/tasks/{got['task_id']}").json()
+    assert t["excluded_worker_ids"] == [a.id] and t["attempt_count"] == 1
+    assert a.lease() is None  # 換台
+    assert b.lease()["task_id"] == got["task_id"]
+
+
+def test_missing_model_not_counted_and_fails_when_all_excluded(h):
+    a, b = h.worker("a"), h.worker("b")
+    a.register()
+    b.register()
+    h.submit()
+    got = a.lease()
+    r = a.post(f"/tasks/{got['task_id']}/fail", json={"error_code": "missing_model", "message": "x.safetensors"})
+    assert r.json()["status"] == "queued"
+    t = h.client.get(f"/api/v1/tasks/{got['task_id']}").json()
+    assert t["attempt_count"] == 0 and t["excluded_worker_ids"] == [a.id]
+    got = b.lease()
+    r = b.post(f"/tasks/{got['task_id']}/fail", json={"error_code": "missing_node", "message": "FooNode"})
+    t = h.client.get(f"/api/v1/tasks/{got['task_id']}").json()
+    assert r.json()["status"] == "failed" and t["error"]["message"] == "FooNode"
+
+
+def test_last_worker_shown_after_finish(h):
+    w = h.worker("render-01")
+    w.register()
+    job = h.submit().json()
+    got = w.lease()
+    w.post(f"/tasks/{got['task_id']}/started", json={})
+    w.post(f"/tasks/{got['task_id']}/complete", json={})
+    j = h.client.get(f"/api/v1/jobs/{job['id']}").json()
+    assert j["tasks"][0]["worker"] is None
+    assert j["tasks"][0]["last_worker"]["name"] == "render-01"
+    lst = h.client.get("/api/v1/jobs", params={"with_tasks": 1}).json()["jobs"][0]
+    assert lst["tasks"][0]["last_worker"]["name"] == "render-01"

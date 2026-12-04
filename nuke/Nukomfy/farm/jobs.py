@@ -180,6 +180,16 @@ def worker_names(job):
     return names
 
 
+def last_worker_names(job):
+    """已結束的 task 最後在哪幾台算（§9.4），依 task 順序、不重複。"""
+    names = []
+    for t in job.get('tasks') or []:
+        w = t.get('last_worker') or {}
+        if w.get('name') and w['name'] not in names:
+            names.append(w['name'])
+    return names
+
+
 def merge_jobs(current, updates):
     """輪詢結果併入目前的 job 表（以 id 為 key，updated_at 新的贏）。"""
     out = dict(current)

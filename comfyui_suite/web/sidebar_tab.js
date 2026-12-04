@@ -1,5 +1,6 @@
 // Sidebar tab for the Nukomfy Manager panel.
 // Uses the official app.extensionManager.registerSidebarTab API (ComfyUI v1.2.4+).
+// Modified by NukomfyMS: Farm 管理的機器停用重啟按鈕並說明（docs/DESIGN.md N24）
 
 import {
     nukomfyPing,
@@ -808,6 +809,11 @@ async function buildPanel(host, app) {
             activityBtn.title = "Set an admin password first";
             restartBtn.disabled = true;
             restartBtn.title = "Set an admin password first";
+        }
+        if (info && info.farm_worker) {  // NukomfyMS：由 Farm 管理
+            restartBtn.disabled = true;
+            restartBtn.title = "Managed by the NukomfyMS Farm (render node "
+                + info.farm_worker + "). Restart it from Nuke: Render Manager > Farm > Render Nodes.";
         }
         renderHistorySection(historySection, info || {}, refresh);
     }

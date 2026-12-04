@@ -57,6 +57,46 @@ class Progress:
 class Outcome:
     kind: str  # success／error／interrupted／lost
     detail: dict[str, Any] = field(default_factory=dict)
+    code: str = "internal"  # kind == error 時的錯誤分類
+
+
+# ------------------------------------------------------------ 錯誤分類（§9.4）
+
+MODEL_EXTS = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf", ".onnx", ".sft")
+
+
+def classify_rejection(body: Any) -> tuple[str, str]:
+    """ComfyUI 拒絕 `POST /prompt`（驗證失敗）→ (錯誤分類, 訊息)。
+
+    - missing_node：這台沒有 prompt 用到的節點類別
+    - missing_model：模型清單裡沒有指定的檔案（`value_not_in_list` 且值是模型檔）
+    - invalid_input：其他驗證錯誤（prompt 本身的問題，不重試）
+    """
+    if not isinstance(body, dict):
+        return "invalid_input", "ComfyUI 拒絕執行這個 prompt"
+    err = body.get("error") or {}
+    if isinstance(err, str):
+        err = {"message": err}
+    etype = str(err.get("type") or "")
+    emsg = str(err.get("message") or "")
+    if etype == "missing_node_type" or (etype == "invalid_prompt" and "does not exist" in emsg):
+        return "missing_node", "這台算圖機沒有節點：{}".format(emsg or etype)
+    missing_models = []
+    for node in (body.get("node_errors") or {}).values():
+        for e in (node or {}).get("errors") or []:
+            extra = e.get("extra_info") or {}
+            value = str(extra.get("received_value") or "")
+            if e.get("type") == "value_not_in_list" and value.lower().endswith(MODEL_EXTS):
+                missing_models.append(value)
+    if missing_models:
+        return "missing_model", "這台算圖機沒有模型：{}".format("、".join(sorted(set(missing_models))))
+    return "invalid_input", "ComfyUI 拒絕執行這個 prompt：{}".format(emsg or etype or "驗證失敗")
+
+
+def is_oom(data: dict[str, Any]) -> bool:
+    """`execution_error` 是不是顯示卡／記憶體不足。"""
+    text = "{} {}".format(data.get("exception_type") or "", data.get("exception_message") or "").lower()
+    return "outofmemory" in text.replace(" ", "") or "out of memory" in text or "allocation on device" in text
 
 
 class TaskRun:
@@ -68,6 +108,7 @@ class TaskRun:
         self.extra_data: dict[str, Any] = bundle.get("extra_data") or {}
         self.progress = Progress(len(self.prompt))
         self.cancel_reason: str | None = None
+        self.refresh_inventory = False  # 缺節點／模型時，做完要重新回報 inventory
         self._cancel = asyncio.Event()
         self.finished = asyncio.Event()
 
@@ -90,6 +131,9 @@ class TaskRun:
     async def run(self, comfy: ComfyClient, dispatcher: DispatcherClient) -> None:
         try:
             outcome = await self._execute(comfy, dispatcher)
+            if outcome is not None and outcome.kind == "error" and outcome.code == "oom":
+                log.warning("task %s 記憶體不足，先請 ComfyUI 釋放記憶體", self.task_id)
+                await comfy.free()
             if outcome is not None:
                 await self._report(dispatcher, outcome)
         except Exception as exc:  # 不讓單一 task 的錯誤拖垮 Worker
@@ -105,7 +149,10 @@ class TaskRun:
                 try:
                     await comfy.queue_prompt(self.prompt, self.prompt_id, self.extra_data, self.attempt_id)
                 except ComfyHTTPError as exc:
-                    return Outcome("error", {"message": "ComfyUI 拒絕執行這個 prompt", "detail": _dump(exc.body)})
+                    code, message = classify_rejection(exc.body)
+                    if code in ("missing_node", "missing_model"):
+                        self.refresh_inventory = True
+                    return Outcome("error", {"message": message, "detail": _dump(exc.body)}, code)
                 except ComfyUnavailable as exc:
                     return Outcome("lost", {"message": str(exc)})
                 try:
@@ -177,7 +224,7 @@ class TaskRun:
             return Outcome("error", {
                 "message": f"{data.get('node_type', '')}：{data.get('exception_message', '')}".strip("："),
                 "detail": _dump({k: data.get(k) for k in ("node_id", "node_type", "exception_type", "exception_message", "traceback")}),
-            })
+            }, "oom" if is_oom(data) else "internal")
         elif kind == "execution_interrupted":
             return Outcome("interrupted")
         return None
@@ -244,7 +291,7 @@ class TaskRun:
         elif outcome.kind == "lost":
             code, message = "comfy_crash", "ComfyUI 沒有回應，重新排隊"
         else:
-            code, message = "internal", outcome.detail.get("message") or "ComfyUI 執行失敗"
+            code, message = outcome.code, outcome.detail.get("message") or "ComfyUI 執行失敗"
         log.warning("task %s 失敗（%s）：%s", self.task_id, code, message)
         await self._send(dispatcher, "fail", code, message, outcome.detail.get("detail", ""))
 

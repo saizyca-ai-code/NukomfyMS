@@ -8,7 +8,9 @@ from .context import iso
 from .models import Job, Task, TaskAttempt, Worker
 
 
-def task_dict(t: Task, worker: Worker | None = None, full: bool = False) -> dict[str, Any]:
+def task_dict(
+    t: Task, worker: Worker | None = None, full: bool = False, last_worker: Worker | None = None
+) -> dict[str, Any]:
     d = {
         "id": t.id,
         "job_id": t.job_id,
@@ -25,6 +27,7 @@ def task_dict(t: Task, worker: Worker | None = None, full: bool = False) -> dict
         "cancel_requested": t.cancel_requested_at is not None,
         "error": t.error,
         "worker": {"id": worker.id, "name": worker.name, "comfyui_url": worker.comfyui_url} if worker else None,
+        "last_worker": {"id": last_worker.id, "name": last_worker.name} if last_worker else None,
         "queued_at": iso(t.queued_at),
         "started_at": iso(t.started_at),
         "finished_at": iso(t.finished_at),

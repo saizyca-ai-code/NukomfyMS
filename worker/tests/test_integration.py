@@ -144,3 +144,39 @@ def test_comfy_crash_requeues_and_restarts(farm):
     wait_for(lambda: (x := d.worker("w1")) and x["comfyui_state"] == "running", 40, "ComfyUI 沒有重啟")
     job2 = d.submit("jx2", [sleep_prompt()])
     assert wait_for(lambda: job_status(d, job2["id"], "completed"), 40, "重啟後沒有完成 job")
+
+
+def _fake_state(d, worker_name):
+    import json
+    from urllib.parse import urlparse
+    port = urlparse(d.worker(worker_name)["comfyui_url"]).port
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return json.loads(opener.open(f"http://127.0.0.1:{port}/debug/state").read())
+
+
+def test_oom_frees_memory_and_excludes(farm):
+    d = farm.dispatcher
+    farm.add_worker("w1")
+    wait_for(lambda: (x := d.worker("w1")) and x["comfyui_state"] == "running" and x["node_count"], 40, "Worker 沒有就緒")
+    # managed 模式：ComfyUI 帶著 NUKOMFYMS_WORKER（N24）
+    assert _fake_state(d, "w1")["nukomfyms_worker"] == "w1"
+    job = d.submit("joom", [{"1": {"class_type": "OOM", "inputs": {}}}])
+    done = wait_for(lambda: job_status(d, job["id"], "failed"), 40, "job 沒有失敗")
+    t = d.task(done["tasks"][0]["id"])
+    # 只有一台：記憶體不足立刻排除這台，沒有別台 → 失敗；失敗前先釋放記憶體
+    assert [a["error_code"] for a in t["attempts"]] == ["oom"]
+    assert _fake_state(d, "w1")["frees"] >= 1
+
+
+def test_missing_model_and_node(farm):
+    d = farm.dispatcher
+    farm.add_worker("w1")
+    wait_for(lambda: (x := d.worker("w1")) and x["comfyui_state"] == "running" and x["node_count"], 40, "Worker 沒有就緒")
+    job = d.submit("jmm", [{"1": {"class_type": "NeedsModel", "inputs": {"ckpt_name": "gone.safetensors"}}}])
+    done = wait_for(lambda: job_status(d, job["id"], "failed"), 40, "job 沒有失敗")
+    t = d.task(done["tasks"][0]["id"])
+    assert [a["error_code"] for a in t["attempts"]] == ["missing_model"]
+    assert "gone.safetensors" in t["error"]["message"] and t["attempt_count"] == 0
+
+    ok = d.submit("jok", [{"1": {"class_type": "NeedsModel", "inputs": {"ckpt_name": "have.safetensors"}}}])
+    assert wait_for(lambda: job_status(d, ok["id"], "completed", "failed"), 40, "job 沒有完成")["status"] == "completed"

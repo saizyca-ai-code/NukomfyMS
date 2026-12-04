@@ -446,12 +446,20 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
   - `oom`（ComfyUI 回報記憶體不足）：Worker 先請 ComfyUI 釋放記憶體，task 重新排隊並排除這台（換台重試），算一次失敗。
   - `missing_node`（prompt 驗證找不到節點類別）、`missing_model`（模型清單裡沒有指定的檔案）：排除這台、重新排隊，不算失敗次數；Worker 同時重新回報 inventory。所有 Worker 都被排除時 task 失敗，錯誤訊息寫明缺什麼。
   - 其他 prompt 驗證錯誤：`invalid_input`，不重試（同 M1）。
-- **Suite 交給 Dispatcher 管（N24）**：Worker 以 managed 模式啟動 ComfyUI 時加環境變數 `NUKOMFYMS_WORKER=<worker 名稱>`（attach 模式由管理者自己在 ComfyUI 的啟動環境設定）。Suite 看到這個變數時：可用狀態固定為可用、重啟與管理密碼相關的 API 回 409 並說明「由 NukomfyMS Farm 管理」，ping 回應多 `farm_worker` 欄位；Nuke 上游的機器清單看到這個欄位時，可用狀態與重啟的按鈕停用並提示到 Render Nodes 操作。
+- **Suite 交給 Dispatcher 管（N24）**：Worker 以 managed 模式啟動 ComfyUI 時加環境變數 `NUKOMFYMS_WORKER=<worker 名稱>`（attach 模式由管理者自己在 ComfyUI 的啟動環境設定）。Suite 看到這個變數時：可用狀態固定為可用，設定可用狀態與重啟的 API 回 409（`reason: farm_managed`）並說明改由 Farm 管理，ping 回應多 `farm_worker` 欄位；ComfyUI 側欄的重啟按鈕停用並說明。Nuke 上游的機器清單按 Reboot 時，看到這個欄位就改提示到 Render Nodes 操作（上游 Nuke 沒有設定可用狀態的介面）。Suite 自己的管理密碼仍保留，給強制中斷、清除歷史等 Suite 自己的管理操作用。
 - **`dist/`（N25）**：`tools/build_dist.py` 產生
   - `dist/render-node/NukomfyMS-Worker/`（Worker、`start_worker.bat`、`worker.example.yaml`）與 `dist/render-node/ComfyUI-Nukomfy-Suite/`
   - `dist/nuke/Nukomfy/`（Nuke 外掛）
   - `dist/dispatcher/`（Dispatcher 與設定範例）
   - `dist/README.md`：各自裝到哪裡、版本與 commit
+
+#### 9.4.1 M4 實作紀錄（2026-12-04）
+
+- **Dispatcher**：`scheduling.py` 的錯誤分類 `EXCLUDE_NOW`（oom、missing_node、missing_model 立刻排除這台）、`NOT_COUNTED`（preempted、missing_node、missing_model 不算次數）；task 回傳多 `last_worker`（從 task_attempts 取最後一次，不改資料表）。
+- **Worker**：`task.py` 的 `classify_rejection`（prompt 驗證錯誤分成 missing_node／missing_model／invalid_input）與 `is_oom`；記憶體不足時先 `POST /free` 再回報；缺節點／模型後重新回報 inventory；managed 模式啟動 ComfyUI 時加 `NUKOMFYMS_WORKER`。
+- **Suite**：`server/farm.py`、`routes.py`（ping 的 `farm_worker`、可用狀態與重啟回 409）、`web/modal.js`、`web/sidebar_tab.js`。
+- **Nuke**：`farm/admin.py`（管理密碼記在記憶體）、`farm/api.py` 的管理 API、`gui/farm_nodes.py`（Render Nodes 子分頁、Pools 與 Launch config 對話框）、`gui/farm_queue.py`（`FarmTab` 子分頁、task 顯示最後在哪台算）、上游 `machines_panel.py` 的 Reboot 改提示。
+- **啟動參數編輯**：以 JSON 編輯 `{"args": {...}, "env": {...}}`，單台時顯示合併後的命令列；介面文字照上游用英文。
 
 ---
 
@@ -495,3 +503,5 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 - **M2（2026-12-04，待驗收）**：Nuke 端送出到 Farm 與 Farm 佇列分頁（§9.2.1）。驗證：Dispatcher 35 個自動測試；Nuke 端 15 個自動測試（`nuke/tests`，真的 Dispatcher：送出、重複送出、進行中比對、取消並等待、優先權、本機紀錄同步、輸入快取判斷）；Nuke 16 的 Python／PySide6 實跑（載入所有改過的模組、Farm 列與 Farm 分頁對真的 Dispatcher ＋ ComfyUI 跑完一個 2 段 job）。從 gizmo 按 Submit 的完整流程待使用者在 Nuke 介面驗收。
 
 - **M3（2026-12-04）**：影格分段（§6.1）。驗證：Nuke 端 22 個自動測試（新增 7 個分段測試）；Nuke 16 實跑：開使用者的測試 .nk，走真的送出面板流程送 124 格、段長 30，產生 5 個 task，兩台 Worker（本機兩個 ComfyUI）同時算，輸出 1–124 格完整、本機紀錄每段一筆且範圍正確；Add Workflow 的 Farm 區塊讀寫正確。多台實機測試待使用者有第二台算圖機時再驗。
+
+- **M4（2026-12-04，待驗收）**：算圖機管理與錯誤細分（§9.4.1）。驗證：Dispatcher 39 個自動測試（新增記憶體不足換台、缺模型／節點不算次數且全部排除後失敗、最後在哪台算）；Worker 12 個（新增錯誤分類 4 個、假 ComfyUI 的記憶體不足與缺模型整合測試、managed 模式的環境變數）；Nuke 端 26 個（新增管理密碼與管理 API）；Nuke 16 實跑：Render Nodes 列出兩台、排空／恢復（密碼只問一次）、Free memory、Pool 指派、啟動參數預覽、Suite 對 Farm 機器拒絕重啟（409）、已結束的 task 顯示在哪台算。

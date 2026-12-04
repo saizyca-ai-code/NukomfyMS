@@ -4,6 +4,8 @@ Worker 的 managed 模式直接拿它當 main.py 啟動。prompt 裡的節點類
 - Sleep：inputs.seconds 秒（預設 0.3）
 - Fail：execution_error
 - Crash：程序直接結束（模擬 ComfyUI 當掉）
+- OOM：execution_error（顯示卡記憶體不足）
+- NeedsModel：inputs.ckpt_name 不是 have.safetensors 時驗證失敗（value_not_in_list）
 命令列帶 --fail-start 會立刻以代碼 3 結束（模擬參數錯誤）。
 """
 
@@ -25,7 +27,8 @@ if args.fail_start:
     print("fake comfy: --fail-start", flush=True)
     sys.exit(3)
 
-NODES = ["Sleep", "Fail", "Crash", "SaveImage", "KSampler"]
+NODES = ["Sleep", "Fail", "Crash", "OOM", "NeedsModel", "SaveImage", "KSampler"]
+frees: list[int] = []
 sockets: set[web.WebSocketResponse] = set()
 history: dict[str, dict] = {}
 queue: list[str] = []
@@ -51,9 +54,12 @@ async def execute(prompt_id: str, prompt: dict) -> None:
             await broadcast("executing", {"node": node_id, "prompt_id": prompt_id})
             if ct == "Crash":
                 os._exit(1)
-            if ct == "Fail":
+            if ct in ("Fail", "OOM"):
                 data = {"prompt_id": prompt_id, "node_id": node_id, "node_type": ct,
                         "exception_type": "RuntimeError", "exception_message": "故意失敗", "traceback": []}
+                if ct == "OOM":
+                    data.update(exception_type="torch.OutOfMemoryError",
+                                exception_message="CUDA out of memory. Tried to allocate 2.00 GiB")
                 await broadcast("execution_error", data)
                 history[prompt_id] = {"status": {"status_str": "error", "completed": False, "messages": [["execution_error", data]]}}
                 return
@@ -91,7 +97,16 @@ async def post_prompt(request):
     prompt = body["prompt"]
     for node in prompt.values():
         if node.get("class_type") not in NODES:
-            return web.json_response({"error": {"type": "invalid_prompt", "message": "missing node"}, "node_errors": {}}, status=400)
+            return web.json_response({"error": {"type": "invalid_prompt", "message": "Cannot execute because node {} does not exist.".format(node.get("class_type"))}, "node_errors": {}}, status=400)
+    for nid, node in prompt.items():
+        ckpt = (node.get("inputs") or {}).get("ckpt_name")
+        if node.get("class_type") == "NeedsModel" and ckpt != "have.safetensors":
+            return web.json_response({
+                "error": {"type": "prompt_outputs_failed_validation", "message": "Prompt outputs failed validation"},
+                "node_errors": {nid: {"class_type": "NeedsModel", "errors": [{
+                    "type": "value_not_in_list", "message": "Value not in list",
+                    "details": "ckpt_name: '{}' not in ['have.safetensors']".format(ckpt),
+                    "extra_info": {"input_name": "ckpt_name", "received_value": ckpt}}]}}}, status=400)
     pid = body["prompt_id"]
     running[pid] = asyncio.create_task(execute(pid, prompt))
     return web.json_response({"prompt_id": pid, "number": 1, "node_errors": {}})
@@ -118,7 +133,12 @@ async def get_history(request):
 
 
 async def free(_):
+    frees.append(1)
     return web.json_response({})
+
+
+async def debug_state(_):
+    return web.json_response({"frees": len(frees), "nukomfyms_worker": os.environ.get("NUKOMFYMS_WORKER")})
 
 
 async def debug_received(_):
@@ -148,6 +168,7 @@ app.router.add_get("/queue", get_queue)
 app.router.add_get("/history/{pid}", get_history)
 app.router.add_post("/free", free)
 app.router.add_get("/debug/received", debug_received)
+app.router.add_get("/debug/state", debug_state)
 app.router.add_get("/ws", ws_handler)
 
 if __name__ == "__main__":

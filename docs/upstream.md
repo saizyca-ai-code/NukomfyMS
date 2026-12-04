@@ -28,3 +28,7 @@
 | `nuke/Nukomfy/data/input_cache_writer.py` | Farm job 的輸入快取是否還在用改問 Dispatcher | M2 |
 | `nuke/Nukomfy/gui/submit_panel.py` | 影格分段：batch 迴圈改走 (batch, 段)，每段套輸入／輸出影格、本機紀錄記該段範圍；seed 只照 batch 數前進 | M3 |
 | `nuke/Nukomfy/gui/add_workflow.py` | 加 Farm 區塊（可分段、預設段長），存進 `metadata.json` 的 `farm` | M3 |
+| `nuke/Nukomfy/gui/machines_panel.py` | Farm 管理的機器按 Reboot 時改提示到 Render Nodes | M4 |
+| `comfyui_suite/server/routes.py` | Worker 管的機器：ping 帶 `farm_worker`、可用狀態固定可用、設定可用狀態與重啟回 409 | M4 |
+| `comfyui_suite/web/modal.js` | 顯示 409 `farm_managed` 的說明 | M4 |
+| `comfyui_suite/web/sidebar_tab.js` | Farm 管理的機器停用重啟按鈕 | M4 |

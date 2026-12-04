@@ -361,7 +361,8 @@ class Agent:
         self.comfy.set_url(f"http://127.0.0.1:{cfg.port}")
         self.state = "starting"
         try:
-            await self.proc.start(cfg.argv, cfg.env)
+            # N24：Suite 看到這個變數就把管理功能交給 Dispatcher
+            await self.proc.start(cfg.argv, {**cfg.env, "NUKOMFYMS_WORKER": self.cfg.name})
         except StartupError as exc:
             self.state = "stopped"
             tail = self.proc.log_tail()
@@ -425,6 +426,8 @@ class Agent:
     async def _execute(self, run: TaskRun) -> None:
         try:
             await run.run(self.comfy, self.dispatcher)
+            if run.refresh_inventory:
+                self.inventory_dirty = True  # 缺節點／模型：重新回報，Dispatcher 才不會再派過來
         finally:
             if self.run is run:
                 self.run = None

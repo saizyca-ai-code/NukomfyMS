@@ -38,8 +38,29 @@ class JobIn(BaseModel):
 
 def _job_with_tasks(s, job: Job) -> dict:
     tasks = s.scalars(select(Task).where(Task.job_id == job.id).order_by(Task.index)).all()
-    workers = _workers_by_id(s, {t.lease_worker_id for t in tasks if t.lease_worker_id})
-    return job_dict(job, [task_dict(t, workers.get(t.lease_worker_id)) for t in tasks])
+    return job_dict(job, _task_dicts(s, tasks))
+
+
+def _task_dicts(s, tasks) -> list[dict]:
+    """task 清單＋目前的 Worker＋最後一次嘗試的 Worker（已結束的 task 也看得到在哪台算，§9.4）。"""
+    last = _last_attempt_workers(s, [t.id for t in tasks])
+    workers = _workers_by_id(s, {t.lease_worker_id for t in tasks if t.lease_worker_id} | set(last.values()))
+    return [task_dict(t, workers.get(t.lease_worker_id), last_worker=workers.get(last.get(t.id))) for t in tasks]
+
+
+def _last_attempt_workers(s, task_ids: list[str]) -> dict[str, str]:
+    if not task_ids:
+        return {}
+    out: dict[str, str] = {}
+    rows = s.execute(
+        select(TaskAttempt.task_id, TaskAttempt.worker_id)
+        .where(TaskAttempt.task_id.in_(task_ids))
+        .order_by(TaskAttempt.started_at)
+    ).all()
+    for task_id, worker_id in rows:  # 依時間排序，後面的覆蓋前面的
+        if worker_id:
+            out[task_id] = worker_id
+    return out
 
 
 def _workers_by_id(s, ids: set) -> dict[str, Worker]:
@@ -245,8 +266,7 @@ def list_tasks(prompt_ids: str = Query(..., min_length=1), ctx: Context = Depend
     ids = [p for p in prompt_ids.split(",") if p][:200]
     with ctx.db.read() as s:
         tasks = s.scalars(select(Task).where(Task.prompt_id.in_(ids))).all()
-        workers = _workers_by_id(s, {t.lease_worker_id for t in tasks if t.lease_worker_id})
-        return {"tasks": [task_dict(t, workers.get(t.lease_worker_id)) for t in tasks]}
+        return {"tasks": _task_dicts(s, tasks)}
 
 
 @router.get("/tasks/{task_id}")

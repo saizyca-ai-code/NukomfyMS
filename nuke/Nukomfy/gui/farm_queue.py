@@ -1,4 +1,6 @@
-"""Render Manager 的 Farm 分頁（docs/DESIGN.md §9.2）。
+"""Render Manager 的 Farm 分頁（docs/DESIGN.md §9.2、§9.4）。
+
+分成「Jobs」（這個檔案）與「Render Nodes」（`farm_nodes.py`）兩個子分頁（N21）。
 
 - 每 2.5 秒用 `updated_since` 輪詢 Dispatcher（N13），只在分頁看得到時輪詢。
 - 預設顯示全部人的 job，可切換「只看我的」（N17）。
@@ -293,7 +295,9 @@ class FarmQueueWidget(QtWidgets.QWidget):
         it.setText(C_PROG, _pct(farm_jobs.job_progress(j)))
         it.setText(C_PRIO, str(j.get('priority', '')))
         it.setText(C_POOL, ', '.join(self._pools.get(p, p) for p in j.get('pool_ids') or []) or 'Any')
-        it.setText(C_NODE, ', '.join(farm_jobs.worker_names(j)))
+        running = farm_jobs.worker_names(j)
+        it.setText(C_NODE, ', '.join(running or farm_jobs.last_worker_names(j)))
+        it.setForeground(C_NODE, QtGui.QBrush(QtGui.QColor('#ccc' if running else '#888')))
         it.setText(C_TIME, _local_time(j.get('created_at')))
         for col in (C_PROG, C_PRIO):
             it.setTextAlignment(col, QtCore.Qt.AlignCenter)
@@ -332,7 +336,13 @@ class FarmQueueWidget(QtWidgets.QWidget):
         ch.setText(C_PROG, _pct(t.get('progress')))
         ch.setTextAlignment(C_PROG, QtCore.Qt.AlignCenter)
         w = t.get('worker') or {}
-        ch.setText(C_NODE, w.get('name', '') if t.get('status') in ('assigned', 'running') else '')
+        last = t.get('last_worker') or {}
+        if t.get('status') in ('assigned', 'running') and w:
+            ch.setText(C_NODE, w.get('name', ''))
+            ch.setForeground(C_NODE, QtGui.QBrush(QtGui.QColor('#ccc')))
+        else:  # 已結束或重新排隊：最後一次在哪台算（灰色）
+            ch.setText(C_NODE, last.get('name', ''))
+            ch.setForeground(C_NODE, QtGui.QBrush(QtGui.QColor('#888')))
         ch.setText(C_TIME, _local_time(t.get('started_at')))
 
     def _apply_filter(self, *_a):
@@ -429,34 +439,53 @@ class FarmQueueWidget(QtWidgets.QWidget):
 # ----------------------------------------------------------------------
 # render_queue_panel 接線用
 # ----------------------------------------------------------------------
+class FarmTab(QtWidgets.QTabWidget):
+    """Farm 分頁：Jobs ／ Render Nodes 兩個子分頁（N21）。"""
+
+    def __init__(self, panel=None, parent=None):
+        super().__init__(parent)
+        from Nukomfy.gui.farm_nodes import FarmNodesWidget
+        self.jobs = FarmQueueWidget(panel=panel)
+        self.nodes = FarmNodesWidget()
+        self.addTab(self.jobs, 'Jobs')
+        self.addTab(self.nodes, 'Render Nodes')
+
+    def stop(self):
+        self.jobs.stop()
+        self.nodes.stop()
+
+
 def attach(panel, tabs):
     """有設定 Dispatcher 才加 Farm 分頁。"""
     panel._farm_queue = None
+    panel._farm_tab = None
     if not target.farm_enabled():
         return None
-    w = FarmQueueWidget(panel=panel)
-    tabs.addTab(w, 'Farm')
-    panel._farm_queue = w
-    return w
+    tab = FarmTab(panel=panel)
+    tabs.addTab(tab, 'Farm')
+    panel._farm_tab = tab
+    panel._farm_queue = tab.jobs
+    return tab.jobs
 
 
 def focus(panel, machine_id):
     """送出成功後打開 Render Manager：Farm 的 id 就切到 Farm 分頁。回傳是否處理了。"""
     if machine_id != target.FARM_MACHINE_ID:
         return False
-    w = getattr(panel, '_farm_queue', None)
-    if w is None:
+    tab = getattr(panel, '_farm_tab', None)
+    if tab is None:
         return True
     try:
-        panel._main_tabs.setCurrentWidget(w)
-        w.reload()
+        panel._main_tabs.setCurrentWidget(tab)
+        tab.setCurrentWidget(tab.jobs)
+        tab.jobs.reload()
     except RuntimeError:
         pass
     return True
 
 
 def detach(panel):
-    w = getattr(panel, '_farm_queue', None)
+    w = getattr(panel, '_farm_tab', None)
     if w is not None:
         try:
             w.stop()

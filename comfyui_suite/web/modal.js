@@ -1,4 +1,5 @@
 // Shared modal infrastructure for the Nukomfy Manager sidebar.
+// Modified by NukomfyMS: Farm 管理的機器回 409 farm_managed 時顯示說明（docs/DESIGN.md N24）
 // Two surfaces:
 //   - openModal(opts): generic overlay dialog (used by the history list +
 //     job detail viewers).
@@ -106,6 +107,9 @@ export function mapAuthError(res) {
     }
     if (status === 400 && body && body.reason === "invalid_value") {
         return "Server rejected the values.";
+    }
+    if (status === 409 && body && body.reason === "farm_managed") {
+        return body.message || "This machine is managed by the NukomfyMS Farm.";
     }
     if (status === 0) return "Cannot reach server.";
     return "Action failed. Try again.";

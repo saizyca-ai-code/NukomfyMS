@@ -44,7 +44,7 @@ class FarmClient(object):
         self.timeout = timeout
 
     # ------------------------------------------------------------------
-    def _request(self, method, path, body=None, params=None, timeout=None):
+    def _request(self, method, path, body=None, params=None, timeout=None, headers=None):
         if not self.base:
             raise FarmError('Farm (Dispatcher) URL is not set.')
         url = self.base + '/api/v1' + path
@@ -52,7 +52,7 @@ class FarmClient(object):
             url += '?' + urllib.parse.urlencode(
                 {k: v for k, v in params.items() if v is not None})
         data = None
-        headers = dict(_UA)
+        headers = dict(_UA, **(headers or {}))
         if body is not None:
             data = json.dumps(body).encode('utf-8')
             headers['Content-Type'] = 'application/json'
@@ -124,3 +124,53 @@ class FarmClient(object):
 
     def list_workers(self):
         return (self._request('GET', '/workers') or {}).get('workers') or []
+
+    # ------------------------------------------------------------------
+    # 管理 API（§7.5、§8.4），header X-NMS-Admin-Password
+    # ------------------------------------------------------------------
+    def admin(self, method, path, password, body=None):
+        return self._request(method, '/admin' + path, body=body,
+                             headers={'X-NMS-Admin-Password': password or ''})
+
+    def admin_check(self, password):
+        return self.admin('GET', '/check', password)
+
+    def set_worker_mode(self, password, worker_id, mode):
+        return self.admin('POST', '/workers/{}/mode'.format(worker_id), password, {'mode': mode})
+
+    def comfyui_action(self, password, worker_id, action, force=False):
+        return self.admin('POST', '/workers/{}/comfyui'.format(worker_id), password,
+                          {'action': action, 'force': bool(force)})
+
+    def delete_worker(self, password, worker_id):
+        return self.admin('DELETE', '/workers/{}'.format(worker_id), password)
+
+    def set_worker_pools(self, password, worker_id, pool_ids):
+        return self.admin('PUT', '/workers/{}/pools'.format(worker_id), password,
+                          {'pool_ids': list(pool_ids)})
+
+    def create_pool(self, password, name, description=''):
+        return self.admin('POST', '/pools', password, {'name': name, 'description': description})
+
+    def update_pool(self, password, pool_id, name, description=''):
+        return self.admin('PATCH', '/pools/{}'.format(pool_id), password,
+                          {'name': name, 'description': description})
+
+    def delete_pool(self, password, pool_id):
+        return self.admin('DELETE', '/pools/{}'.format(pool_id), password)
+
+    def get_launch(self, password, worker_id=None):
+        path = '/workers/{}/launch_config'.format(worker_id) if worker_id else '/launch_config/default'
+        return self.admin('GET', path, password)
+
+    def put_launch(self, password, config, worker_id=None):
+        path = '/workers/{}/launch_config'.format(worker_id) if worker_id else '/launch_config/default'
+        return self.admin('PUT', path, password, {'args': config.get('args') or {},
+                                                  'env': config.get('env') or {}})
+
+    def effective_launch(self, password, worker_id):
+        return self.admin('GET', '/workers/{}/launch_config/effective'.format(worker_id), password)
+
+    def apply_launch(self, password, worker_id, now=False):
+        return self.admin('POST', '/workers/{}/launch_config/apply'.format(worker_id), password,
+                          {'now': bool(now)})
