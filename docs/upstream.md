@@ -26,3 +26,5 @@
 | `nuke/Nukomfy/gui/render_queue_panel.py` | 加 Farm 分頁；送出後切到 Farm 分頁 | M2 |
 | `nuke/Nukomfy/gui/settings_panel.py` | Jobs 分頁加 Farm 區塊 | M2 |
 | `nuke/Nukomfy/data/input_cache_writer.py` | Farm job 的輸入快取是否還在用改問 Dispatcher | M2 |
+| `nuke/Nukomfy/gui/submit_panel.py` | 影格分段：batch 迴圈改走 (batch, 段)，每段套輸入／輸出影格、本機紀錄記該段範圍；seed 只照 batch 數前進 | M3 |
+| `nuke/Nukomfy/gui/add_workflow.py` | 加 Farm 區塊（可分段、預設段長），存進 `metadata.json` 的 `farm` | M3 |

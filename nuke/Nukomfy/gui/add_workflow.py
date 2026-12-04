@@ -1,4 +1,5 @@
 """Dialog to import or edit a ComfyUI workflow in the personal library."""
+# Modified by NukomfyMS: 加入 Farm 區塊（影格分段設定，docs/DESIGN.md §6）
 
 import datetime
 import json
@@ -31,6 +32,7 @@ from Nukomfy.gui._splitter import DottedSplitter
 from Nukomfy.gui._no_wheel import NoWheelComboBox
 from Nukomfy.gui._fields import NukomfyLineEdit, NukomfyPlainTextEdit
 from Nukomfy.gui import _focus_drop
+from Nukomfy.gui import farm_workflow as _farm_wf
 
 from Nukomfy.gui.add_workflow_parser import (
     _ParamWorker,
@@ -455,6 +457,7 @@ class AddWorkflowDialog(QtWidgets.QDialog):
         self._opt_output_preview.setChecked(opts.get('output_preview', True))
         self._opt_color_reads.setChecked(opts.get('color_reads', True))
         self._opt_word_wrap.setChecked(opts.get('word_wrap', False))
+        _farm_wf.prefill(self, item._meta)  # NukomfyMS
 
         title_node_hex = opts.get('title_node_color')
         if (title_node_hex and isinstance(title_node_hex, str)
@@ -1080,6 +1083,7 @@ class AddWorkflowDialog(QtWidgets.QDialog):
         left_lay.addWidget(grp_usage, 1)
         left_lay.addWidget(grp_opts)
         left_lay.addWidget(grp_panel)
+        left_lay.addWidget(_farm_wf.build(self))  # NukomfyMS
 
         left_scroll = QtWidgets.QScrollArea()
         left_scroll.setWidget(left_pane_inner)
@@ -2862,6 +2866,7 @@ class AddWorkflowDialog(QtWidgets.QDialog):
                 'color_reads':  self._opt_color_reads.isChecked(),
                 'word_wrap':    self._opt_word_wrap.isChecked(),
             },
+            'farm':          _farm_wf.value(self),  # NukomfyMS
         }
 
         # Workflow integrity hash (logical, strips cosmetic fields).

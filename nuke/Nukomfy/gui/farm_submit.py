@@ -112,6 +112,24 @@ class FarmTargetBar(QtWidgets.QGroupBox):
         self._pool.setMinimumWidth(120)
         lay.addWidget(self._pool)
 
+        # 影格分段（§6、N20）：workflow 標成可分段才顯示
+        self._chunk_lbl = QtWidgets.QLabel('Chunk')
+        lay.addWidget(self._chunk_lbl)
+        self._chunk = QtWidgets.QSpinBox()
+        self._chunk.setRange(0, 100000)
+        self._chunk.setSpecialValueText('Off')
+        self._chunk.setSuffix(' fr')
+        self._chunk.setFixedWidth(80)
+        self._chunk.setToolTip(
+            'Frames per chunk. Each chunk is a separate task, so several\n'
+            'render nodes can work on the same shot. 0 = do not split.')
+        lay.addWidget(self._chunk)
+        self._chunk_info = QtWidgets.QLabel('')
+        self._chunk_info.setStyleSheet(_DIM)
+        lay.addWidget(self._chunk_info)
+        self._chunkable = False
+        self.set_chunkable(False)
+
         lay.addStretch(1)
 
         self._rb_machine = QtWidgets.QRadioButton('Specific machine (below)')
@@ -137,6 +155,20 @@ class FarmTargetBar(QtWidgets.QGroupBox):
         pid = self._pool.currentData()
         return [pid] if pid else []
 
+    def chunk_size(self):
+        return int(self._chunk.value()) if self._chunkable else 0
+
+    def set_chunkable(self, chunkable, default_size=0):
+        self._chunkable = bool(chunkable)
+        if chunkable:
+            self._chunk.setValue(int(default_size))
+        for w in (self._chunk_lbl, self._chunk, self._chunk_info):
+            w.setVisible(self._chunkable)
+
+    def set_chunk_info(self, text, warn=False):
+        self._chunk_info.setText(text)
+        self._chunk_info.setStyleSheet(_WARN if warn else _DIM)
+
     def set_farm_selected(self, on):
         if self._farm_only:
             return
@@ -144,7 +176,7 @@ class FarmTargetBar(QtWidgets.QGroupBox):
 
     def _on_toggled(self, _checked):
         on = self.farm_selected()
-        for w in (self._priority, self._pool):
+        for w in (self._priority, self._pool, self._chunk):
             w.setEnabled(on)
         self.modeChanged.emit(on)
 
@@ -191,6 +223,9 @@ class FarmTargetBar(QtWidgets.QGroupBox):
 
     def stop(self):
         self._thread = _stop(self._thread)
+        timer = getattr(self, '_chunk_timer', None)
+        if timer is not None:
+            timer.stop()
 
 
 # ----------------------------------------------------------------------
@@ -214,7 +249,70 @@ def attach(panel, top_lay, machines_grp, refresh_btn=None):
     _apply(bar.farm_selected())
     panel._farm_bar = bar
     bar.refresh()
+    QtCore.QTimer.singleShot(0, lambda: _init_chunking(panel, bar))
     return bar
+
+
+# ----------------------------------------------------------------------
+# 影格分段（§6、N20）
+# ----------------------------------------------------------------------
+def _init_chunking(panel, bar):
+    """讀 workflow 的 Farm 設定；可分段時顯示 Chunk 欄並定時更新預估段數。"""
+    from Nukomfy.farm import chunks as farm_chunks
+    try:
+        from Nukomfy.gui.submit_panel import _resolve_workflow_path
+        path = _resolve_workflow_path(panel._workflow_id, panel._workflow_path)
+    except Exception:
+        _log.exception('Farm chunk settings lookup failed')
+        path = None
+    cfg = farm_chunks.read_settings(path)
+    try:
+        bar.set_chunkable(cfg['chunkable'], cfg['chunk_size'])
+    except RuntimeError:  # 面板已關
+        return
+    if not cfg['chunkable']:
+        return
+
+    def _tick():
+        try:
+            chunks, reason = chunk_plan(panel)
+            bar.set_chunk_info(farm_chunks.describe(chunks, reason, True),
+                               warn=bool(reason))
+        except RuntimeError:  # 面板已關，timer 跟著 bar 一起刪
+            return
+        except Exception:
+            _log.debug('chunk preview failed', exc_info=True)
+
+    bar._chunk_timer = QtCore.QTimer(bar)
+    bar._chunk_timer.setInterval(700)
+    bar._chunk_timer.timeout.connect(_tick)
+    bar._chunk_timer.start()
+    bar._chunk.valueChanged.connect(lambda _v: _tick())
+    _tick()
+
+
+def chunk_plan(panel, input_ranges=None, output_params=None, batch_count=None):
+    """依送出面板目前的設定算分段。沒選 Farm 或不可分段時回傳 (None, '')。
+
+    `input_ranges` 是上游的 [(param, (first, last))]；送出流程傳入它實際用的，
+    預覽時省略就從面板現在的值算。
+    """
+    from Nukomfy.farm import chunks as farm_chunks
+    bar = getattr(panel, '_farm_bar', None)
+    if bar is None or not bar.farm_selected() or not bar.chunk_size():
+        return None, ''
+    if input_ranges is None:
+        input_params = [p for p in panel._gizmo_params
+                        if p.get('role') == 'input' and p.get('enabled', True)]
+        input_ranges = panel._build_full_input_ranges(input_params)
+    if output_params is None:
+        output_params = [p for p in panel._gizmo_params
+                         if p.get('role') == 'output' and p.get('enabled', True)]
+    return farm_chunks.plan(
+        True, bar.chunk_size(),
+        [(p.get('io_mode'), fr[0], fr[1]) for p, fr in input_ranges],
+        [p.get('io_mode') for p in output_params],
+        panel._batch_value() if batch_count is None else batch_count)
 
 
 def detach(panel):

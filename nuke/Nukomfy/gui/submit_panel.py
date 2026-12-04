@@ -1,5 +1,5 @@
 """Modal submit dialog: queue status, frame ranges, input cache, submit."""
-# Modified by NukomfyMS: 加入送出到 Farm（Dispatcher）的目標選項與分流（docs/DESIGN.md §9.1）
+# Modified by NukomfyMS: 加入送出到 Farm（Dispatcher）的目標選項、分流與影格分段（docs/DESIGN.md §6、§9.1）
 
 import datetime
 import json
@@ -19,6 +19,7 @@ from Nukomfy.core.identity import current_user, ws_session_id
 from Nukomfy.core.settings import settings
 from Nukomfy.utils.log_format import fmt_job, fmt_machine
 from Nukomfy.farm import target as _farm
+from Nukomfy.farm import chunks as _farm_chunks
 from Nukomfy.gui import farm_submit as _farm_submit
 from Nukomfy.gui.ui_state import ui_state, center_on_screen
 from Nukomfy.gui.icons import (icon_font, material_icon, set_press_icon,
@@ -2650,8 +2651,13 @@ class SubmitPanel(QtWidgets.QDialog):
             farm_batch = _farm_submit.make_batch(
                 self, nk_path, node_name, extra.get('nfy_workflow_name', ''),
                 output_path_list, batch_count, submitted_by, submitter_host)
+        # NukomfyMS：影格分段（§6）。分段時每段一個 task，batch 一定是 1
+        chunk_list = None
+        if farm_batch is not None:
+            chunk_list, _reason = _farm_submit.chunk_plan(
+                self, input_ranges, output_params, batch_count)
         try:
-            for batch_idx in range(batch_count):
+            for batch_idx, chunk in _farm_chunks.iterations(batch_count, chunk_list):
                 submit_wf = copy.deepcopy(api_wf)
 
                 used_this_iter = apply_seed_control(
@@ -2671,6 +2677,12 @@ class SubmitPanel(QtWidgets.QDialog):
                     inject_output_params(submit_wf, output_params,
                                          per_output_starts, out_info, machine=m)
 
+                chunk_frames = (None, None)
+                if chunk is not None:  # NukomfyMS：套用這一段的輸入／輸出影格
+                    chunk_frames = _farm_chunks.apply(
+                        submit_wf, chunk, input_params,
+                        [fr for _p, fr in input_ranges], output_params, output_starts)
+
                 # Per-iteration output_ranges (shifted by batch_idx). For Range
                 # outputs end stays None - display resolves it from disk.
                 iter_entries = []
@@ -2681,6 +2693,11 @@ class SubmitPanel(QtWidgets.QDialog):
                         'end': (e['end'] + batch_idx) if e['end'] is not None else None,
                         'io_mode': e['io_mode'],
                     })
+                iter_input_entries = input_ranges_entries
+                if chunk is not None:  # NukomfyMS
+                    iter_entries = _farm_chunks.output_entries(iter_entries, chunk)
+                    iter_input_entries = _farm_chunks.input_entries(
+                        input_ranges_entries, chunk)
 
                 # Per-iteration output paths with resolved frame numbers (Single)
                 # or #### template left intact (Range - end unknown).
@@ -2863,8 +2880,8 @@ class SubmitPanel(QtWidgets.QDialog):
                 sent_at = datetime.datetime.now().isoformat(
                     timespec='microseconds')
                 iter_extra['nfy_sent_at'] = sent_at
-                if input_ranges_entries:
-                    iter_extra['nfy_input_ranges'] = input_ranges_entries
+                if iter_input_entries:
+                    iter_extra['nfy_input_ranges'] = iter_input_entries
                 if iter_entries:
                     iter_extra['nfy_output_ranges'] = iter_entries
                     # Also expose as nfy_frame_range so the parser's lookup
@@ -2917,7 +2934,8 @@ class SubmitPanel(QtWidgets.QDialog):
                 try:
                     try:
                         if farm_batch is not None:  # NukomfyMS
-                            resp = farm_batch.add(submit_wf, iter_extra, prompt_id)
+                            resp = farm_batch.add(submit_wf, iter_extra, prompt_id,
+                                                  *chunk_frames)
                         else:
                             resp = post_prompt(m.url, submit_wf,
                                                client_id=ws_session_id(),
@@ -2974,7 +2992,7 @@ class SubmitPanel(QtWidgets.QDialog):
                         output_paths=iter_output_paths,
                         batch_count=batch_count,
                         seeds_used=seeds_used_labeled or None,
-                        input_ranges=input_ranges_entries or None,
+                        input_ranges=iter_input_entries or None,
                         batch_index=batch_idx + 1,
                         nfy_job_id=nfy_job_id,
                         nfy_submitted_by=submitted_by,
@@ -3009,7 +3027,9 @@ class SubmitPanel(QtWidgets.QDialog):
                 posts_ok = 0
             raise
         finally:
-            self._advance_seed_knobs(base_seeds, last_used_seeds, posts_ok)
+            # NukomfyMS：分段時 posts_ok 是段數，seed 只照 batch 數前進
+            self._advance_seed_knobs(base_seeds, last_used_seeds,
+                                     min(posts_ok, batch_count))
 
     def _advance_seed_knobs(self, base_seeds, last_used_seeds, posts_ok):
         """Write the NEXT seed into each seed knob after queueing.

@@ -47,6 +47,7 @@ NukomfyMS 保留 Nukomfy 的使用方式（Library、gizmo、共用資料夾、R
 | N17 | Farm 佇列的顯示範圍 | **預設顯示全部人的 job**，可切換「只看我的」：看得到整個 Farm 在忙什麼、自己排第幾，方便合成師協調優先權（N11） |
 | N18 | 重複送出與輸出覆寫檢查（Q10） | 沿用上游的判斷與對話框，只把資料來源換掉：「同一個 gizmo 還有沒有在跑的 job」改查 Dispatcher（我的、未結束的 job，比對 `metadata` 的 nk 檔與 node 名稱），「取消執行中的」改呼叫 Dispatcher；輸出覆寫檢查本來就是 Nuke 直接掃共享磁碟，不變。細節見 9.1 |
 | N19 | Nuke 版本（Q8） | 以 **Nuke 16** 為主要測試版本（Python 3.11、PySide6），之後盡量讓合成師都用 16 以上。上游支援 14.1+，Nuke 端新程式仍避開 3.10 以上才有的語法（例如 `match`），維持與上游相同的相容範圍 |
+| N20 | 分段細節（Q6） | **TD 設定、合成師送出時可改**：Add Workflow 標記「可分段」與預設段長（存 `metadata.json`，預設不可分段），送 Farm 時送出面板顯示段長，可改，設 0 就不切。**第一版不做前後重疊（handles）**，需要前後影格的模型標成不可分段。**多條序列輸入影格數不同時不切**，整段一個 task 並提示原因；單張輸入每段都帶同一張。本機紀錄**每段一筆**（同上游一個 prompt 一筆）。各段用同一組 seed。細節見 §6 |
 
 ---
 
@@ -129,13 +130,25 @@ ComfyUI + comfyui_suite（fork）── NukomfyRead／NukomfyWrite 讀寫共用�
 
 ---
 
-## 6. 影格分段（草案）
+## 6. 影格分段（決策見 N3、N20）
 
-- `metadata.json` 新增 Farm 設定：`farm.chunkable`（bool，預設 false）、`farm.chunk_size`（預設段長）；gizmo 上可覆寫段長。由 TD 在 Add Workflow 時設定。
-- 可以分段的條件：所有影像輸入都是 `NukomfyRead` 序列、所有輸出都是 `NukomfyWrite` 序列。Single 模式輸出、影片輸出、跨影格模型不可分段。
-- 第 i 段：`NukomfyRead` 的 `first_frame`／`last_frame` 設成該段範圍；`NukomfyWrite` 的 `frame_start` 設成該段對應的輸出起始格（上游 `inject_output_params` 已支援逐輸出的 `frame_start`）。
-- 各段用同一個 seed（結果一致）；是否需要前後重疊的影格（handles）待討論。
-- Job 狀態由各 Task 彙整；單段失敗只重試那一段。
+- **誰設定**：TD 在 Add Workflow 標記 `farm.chunkable`（bool，預設 false）與 `farm.chunk_size`（預設段長，例如 10），存進 `metadata.json`。gizmo 建立時帶進來；送 Farm 時送出面板顯示「Chunk size」，合成師可改，0 = 不切。送到指定機器時不分段。
+- **可以分段的條件**（送出時檢查，不符合就整段一個 task，並在送出面板說明原因）：workflow 標成可分段；所有輸出都是序列（上游 io_mode 不是 Single），所以 Batch 一定是 1（上游本來就規定有序列輸出時不能 batch，分段與 batch 不會同時出現）；所有序列輸入的影格數相同。單張輸入每段帶同一張。
+- **假設**：輸出第 i 格對應輸入第 i 格（逐格處理的模型）。不符合的模型（影片模型、插格、需要前後影格的）由 TD 標成不可分段。
+- **第 k 段**（段長 n，從 0 起）：每條序列輸入的 `NukomfyRead` `first_frame`／`last_frame` = 該輸入的起始格 + k·n 起算 n 格（最後一段可能較短）；每個 `NukomfyWrite` 的 `frame_start` = 該輸出的起始格 + k·n。各段寫到同一個輸出資料夾，合起來是一條完整序列，Read Outputs 照舊讀整個資料夾。
+- **不做前後重疊（handles）**。
+- **seed**：各段用同一組（上游 seed control 只依 batch 推進，分段不推進）。
+- **送出**：一次送出 = 一個 Farm job，每段一個 task（各自的 `prompt_id`、`nfy_job_id`，`frame_first`／`frame_last` 是該段的輸入範圍）。輸入快取照上游整段先寫完再送出。
+- **本機紀錄**：每段一筆（同上游一個 prompt 一筆），`nfy_output_ranges` 記該段的輸出範圍。
+- **Farm 佇列**：task 列顯示「Frames a–b」取代「Batch n」。Job 狀態由各 task 彙整；單段失敗只重試那一段（Dispatcher 已支援）。
+- **重複送出檢查**（N18）不變：以 job 為單位。
+
+### 6.1 M3 實作紀錄（2026-12-04）
+
+- **程式位置**：純邏輯 `nuke/Nukomfy/farm/chunks.py`（讀設定、`plan` 決定怎麼切與不切的原因、`apply` 套到 prompt、本機紀錄的範圍）；送出面板的 Chunk 欄與預估段數在 `gui/farm_submit.py`；Add Workflow 的 Farm 區塊在 `gui/farm_workflow.py`。上游 `submit_panel.py` 的 batch 迴圈改走 `(batch_idx, chunk)`，`add_workflow.py` 只接線。
+- **設定來源**：送出時依 gizmo 的 workflow UUID 找到 Library 裡的 `metadata.json` 讀 `farm`，不存在 gizmo 上，所以 TD 改了設定，既有的 gizmo 下次送出就生效。
+- **送出面板**：Target 列在 workflow 可分段時多「Chunk」欄（預設 = TD 的段長，`Off` = 不切）與說明：「N chunks」或不切的原因（例如輸出是單張、序列輸入影格數不同），每 0.7 秒依面板目前的影格範圍更新。
+- **Dispatcher 不用改**：task 本來就有 `frame_first`／`frame_last`，Farm 分頁的 task 列有範圍時顯示「Frames a-b」。
 
 ---
 
@@ -430,7 +443,7 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 | Q3 | ~~Dispatcher 技術堆疊與資料庫~~ | 已決定，見 N7 |
 | Q4 | ~~身分驗證~~ | 已決定，見 N10 |
 | Q5 | Suite 既有功能與 Dispatcher 重疊 | 可用狀態、重啟、每台的管理密碼：保留、改由 Dispatcher 統一，或停用 |
-| Q6 | 分段細節 | 預設段長、是否要重疊影格、seed 規則 |
+| Q6 | ~~分段細節~~ | 已決定，見 N20 |
 | Q7 | ~~第一版的排程功能範圍~~ | 已決定，見 N9 |
 | Q8 | ~~Nuke 版本基準~~ | 已決定，見 N19 |
 | Q9 | Dispatcher 部署位置 | 內部伺服器或其他 |
@@ -459,3 +472,5 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 - **M1（2026-12-04）**：Dispatcher（`dispatcher/`）與 Worker（`worker/`）完成，涵蓋 §7.1–7.5、§8.1–8.4。驗證：Dispatcher 32 個自動測試；Worker 6 個整合測試（真的 Dispatcher ＋ 假 ComfyUI：完成、失敗重試與排除、取消、換啟動參數與失敗退回、失聯重排給另一台、ComfyUI 當掉重啟）；本機真的 ComfyUI 實跑（managed 模式、送 3 段 job 完成、`prompt_id` 與 `extra_data` 原封不動送進 ComfyUI、執行中砍掉 Worker 後 lease 過期重排、Worker 重啟後接手完成）。
   - 尚未做（依里程碑）：錯誤細分（`oom`、`missing_node`、`missing_model`、`timeout`，M4）、機器面板（M4）、Nuke 端（M2）、開機自動啟動與正式部署（M5）。
 - **M2（2026-12-04，待驗收）**：Nuke 端送出到 Farm 與 Farm 佇列分頁（§9.2.1）。驗證：Dispatcher 35 個自動測試；Nuke 端 15 個自動測試（`nuke/tests`，真的 Dispatcher：送出、重複送出、進行中比對、取消並等待、優先權、本機紀錄同步、輸入快取判斷）；Nuke 16 的 Python／PySide6 實跑（載入所有改過的模組、Farm 列與 Farm 分頁對真的 Dispatcher ＋ ComfyUI 跑完一個 2 段 job）。從 gizmo 按 Submit 的完整流程待使用者在 Nuke 介面驗收。
+
+- **M3（2026-12-04）**：影格分段（§6.1）。驗證：Nuke 端 22 個自動測試（新增 7 個分段測試）；Nuke 16 實跑：開使用者的測試 .nk，走真的送出面板流程送 124 格、段長 30，產生 5 個 task，兩台 Worker（本機兩個 ComfyUI）同時算，輸出 1–124 格完整、本機紀錄每段一筆且範圍正確；Add Workflow 的 Farm 區塊讀寫正確。多台實機測試待使用者有第二台算圖機時再驗。

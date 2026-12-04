@@ -310,7 +310,10 @@ class FarmQueueWidget(QtWidgets.QWidget):
             self._fill_task_item(ch, t)
 
     def _fill_task_item(self, ch, t):
-        label = 'Batch {}'.format((t.get('index') or 0) + 1)
+        if t.get('frame_first') is not None:  # 分段的 task（§6）
+            label = 'Frames {}-{}'.format(t['frame_first'], t.get('frame_last', t['frame_first']))
+        else:
+            label = 'Batch {}'.format((t.get('index') or 0) + 1)
         if t.get('attempt_count', 0) > 1:
             label += '  (attempt {}/{})'.format(t['attempt_count'], t.get('max_attempts', ''))
         err = t.get('error') or {}
