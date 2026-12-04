@@ -42,6 +42,7 @@ NukomfyMS 保留 Nukomfy 的使用方式（Library、gizmo、共用資料夾、R
 | N12 | Pool（Q13） | **優先服務**：Worker 先做自己 pool 的工作（多個 pool 依順序），閒著時也做沒指定 pool 的工作；不做專屬保留 |
 | N13 | Nuke 的即時狀態（Q14） | **輪詢**：Farm 佇列頁每 2～3 秒用 `GET /jobs?updated_since=` 取得有變動的 job，只用 Nuke 內建套件 |
 | N14 | 每台的 slot（Q15） | **一個 Worker 程序管一個 ComfyUI**；多張顯卡的機器開多個 Worker（不同名稱與 port） |
+| N15 | 遠端管理啟動參數 | 沒有 Docker 可用，為了不必逐台連進去改，ComfyUI 的啟動參數放在 Dispatcher，由管理者遠端修改（8.4）：**共用預設＋單台覆寫**，**只能改參數與環境變數**（Python 與 ComfyUI 的位置留在本機 `worker.yaml`）；Worker 在工作空檔重啟 ComfyUI 套用，啟動失敗退回上一組能用的。M1 就做（Worker 的設定檔格式依賴它），機器面板上的編輯畫面在 M4 |
 
 ---
 
@@ -266,6 +267,7 @@ Header `X-NMS-Admin-Password`。錯誤次數過多時依 IP 暫時封鎖（同�
 | PUT | `/workers/{id}/pools` | `{pool_ids: [...]}`，順序即優先順序 |
 | POST／PATCH／DELETE | `/pools[/{id}]` | 管理 pool |
 | POST | `/jobs/{id}/priority` | `{priority}`，同步到排隊中的 task |
+| | `/launch_config/...` | ComfyUI 啟動參數，見 8.4 |
 
 ---
 
@@ -280,7 +282,8 @@ Header `X-NMS-Admin-Password`。錯誤次數過多時依 IP 暫時封鎖（同�
 5. ComfyUI 掛掉或連續健康檢查失敗就重啟，執行中的 task 回報 `comfy_crash`。
 
 - 用 ComfyUI 的 `python_embeded` 執行，只依賴 aiohttp、pyyaml。連 Dispatcher 與 ComfyUI 一律不走系統 proxy。
-- 設定檔 `worker.yaml`：Dispatcher URL、Worker token、ComfyUI 模式與啟動指令。
+- 設定檔 `worker.yaml` 只放本機才知道的東西（Dispatcher URL、token、名稱、Python 與 ComfyUI 的位置）；ComfyUI 的啟動參數由 Dispatcher 遠端管理（N15、8.4）。
+- 程式結構參考 ComfyFarm Worker（agent／comfy／process／task 分模組），去掉檔案上傳下載、多 slot、已載入模型推算。
 - 算圖機仍要裝 `comfyui_suite`（提供 `NukomfyRead`／`NukomfyWrite`、進度轉送、任務歷史）。
 - 一個 Worker 程序管一個 ComfyUI（一個 slot）；目前算圖機都是單張顯卡（N14）。
 
@@ -292,11 +295,16 @@ worker_token: xxxxxxxx          # 也可用環境變數 NMS_WORKER_TOKEN
 name: render-01                 # 省略時用 hostname
 comfyui:
   mode: managed                 # managed：Worker 啟動與重啟；attach：連已在執行的 ComfyUI
-  url: http://127.0.0.1:8188    # Worker 自己連的位址
-  public_url: http://render-01.example.local:8188   # 合成師的 Nuke 連得到的位址
-  command: ["python_embeded/python.exe", "-s", "ComfyUI/main.py", "--listen", "--port", "8188", "--disable-assets"]
-  cwd: C:/ComfyUI_windows_portable
+  # managed 模式：執行檔與位置固定在本機，遠端改不到（N15）。相對路徑以這個檔案所在資料夾為準
+  python: ../python_embeded/python.exe
+  main: ../ComfyUI/main.py
+  # attach 模式才需要：
+  # url: http://127.0.0.1:8188
+  # 合成師的 Nuke 連得到的位址；省略時用 http://<hostname>:<port>
+  # public_url: http://render-01.example.local:8188
 ```
+
+ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）。
 
 ### 8.2 Worker API（`/worker/v1`，`Authorization: Bearer <worker token>`）
 
@@ -305,7 +313,8 @@ comfyui:
 | POST | `/register` | `{name, os, agent_version, comfyui_version, comfyui_mode, comfyui_url, gpus, node_types, object_info_hash}` → `{worker_id, object_info_needed}`。同名 Worker 之前持有的 task 以 `worker_lost` 重新排隊（Worker 重啟） |
 | PUT | `/object_info/{hash}` | `object_info_needed` 為 true 時上傳（gzip） |
 | POST | `/inventory` | 只更新 `node_types`／`object_info_hash`（ComfyUI 重啟或收到 `refresh_inventory` 後），執行中的 task 不受影響 |
-| POST | `/heartbeat` | `{comfyui_state, gpus, task: {task_id, attempt_id, progress, current_node} 或 null}` → `{comfyui_desired, mode, commands: [...]}`。延長持有中 task 的 lease |
+| POST | `/heartbeat` | `{comfyui_state, gpus, launch_version, launch_error, task: {task_id, attempt_id, progress, current_node} 或 null}` → `{comfyui_desired, mode, launch_version, commands: [...]}`。延長持有中 task 的 lease |
+| GET | `/launch_config` | 這台合併後的啟動參數（8.4），附 `version` |
 | POST | `/lease` | 沒有可做的 task 回 204；有則回 `{task_id, attempt_id, prompt_id, prompt, extra_data}` |
 | POST | `/tasks/{id}/started` | ComfyUI 已接受 prompt → task 變 `running` |
 | POST | `/tasks/{id}/complete` | |
@@ -322,6 +331,31 @@ comfyui:
 4. `execution_success` → `complete`；`execution_error` → `fail`；`execution_interrupted` 而且是因為取消 → 回報取消。
 5. 輸出由 `NukomfyWrite` 直接寫到共享磁碟（N5），Worker 不處理檔案。
 6. 沒拿到 task 就等 2 秒再 `lease`。
+
+### 8.4 遠端管理啟動參數（N15）
+
+沒有 Docker 等部署工具，改參數要逐台連進去改很麻煩，所以 ComfyUI 的啟動參數放在 Dispatcher，由管理者遠端修改。
+
+- **兩層**：一份**共用預設**（全部算圖機）＋**單台覆寫**。兩者都是：
+  - `args`：ComfyUI 參數，以選項為 key：`{"--port": "8188", "--output-directory": "\\\\server\\share\\out", "--disable-xformers": true}`。值為 `true` 表示不帶值的旗標；單台覆寫設成 `null` 表示拿掉共用預設的那一項。
+  - `env`：環境變數，合併規則同上。
+- **能改的範圍**：只有參數與環境變數。Python 執行檔與 `main.py` 的位置在本機 `worker.yaml`，遠端改不到，管理密碼外洩也不能拿來在算圖機上執行任意程式。選項名稱必須以 `--` 開頭。
+- **Worker 一律加上**：`--listen`（讓合成師的 Nuke 連得到）、`--disable-auto-launch`、`--disable-assets`，不能被拿掉。`--port` 沒設定時用 8188。
+- **套用**：每次修改，該台的 `launch_version` 加一。心跳回應的 `launch_version` 跟 Worker 目前的不同時，Worker 用 `GET /launch_config` 取得新參數，**等手上的 task 做完、不再 lease 新的**，再重啟 ComfyUI。管理者可以選「立刻套用」：執行中的 task 以 `preempted` 重新排隊。
+- **失敗時退回**：新參數讓 ComfyUI 啟動失敗或逾時，Worker 退回上一組能用的參數重新啟動，並在心跳回報 `launch_error`（版本與錯誤訊息、log 最後幾行），機器面板上看得到。
+- **Dispatcher 連不上時**：Worker 把最後一次成功的參數存在本機（`data/launch_config.json`），開機時先用這份啟動 ComfyUI，連上後再比對版本。
+- attach 模式的 ComfyUI 不是 Worker 啟動的，不套用。
+
+資料表 **launch_configs**：`scope`（`default` 或 worker id）、`args`（json）、`env`（json）、`updated_at`。**workers** 另加 `launch_version`（Dispatcher 端最新）、`launch_applied_version`（Worker 回報）、`launch_error`（json）。
+
+管理 API（7.5）：
+
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| GET／PUT | `/launch_config/default` | 共用預設；修改後所有 Worker 的 `launch_version` 加一 |
+| GET／PUT | `/workers/{id}/launch_config` | 單台覆寫 |
+| GET | `/workers/{id}/launch_config/effective` | 合併後的結果與完整的命令列，修改前可預覽 |
+| POST | `/workers/{id}/launch_config/apply` | `{now: true}`：立刻套用，不等 task 做完 |
 
 ---
 
