@@ -38,7 +38,7 @@ NukomfyMS 保留 Nukomfy 的使用方式（Library、gizmo、共用資料夾、R
 | N8 | 路徑轉換（Q2） | 算圖機**全部是 Windows**，第一版**不做跨作業系統的路徑轉換**。Nuke 送出 Farm 時以「目標系統 = Windows」套用上游既有的 Path Substitutions（Nuke 在 Linux／macOS 時才有作用）；Worker 註冊時回報作業系統，Dispatcher 只派給 Windows Worker。日後若加入其他系統，再改成「Nuke 為每種系統各產生一份 prompt、Dispatcher 依 Worker 系統挑選」 |
 | N9 | 第一版排程範圍（Q7） | 基本：節點相容檢查、同一 task 在同一台失敗 2 次就排除該台、Worker 模式（active／draining／disabled）、作業系統相符。另外做**優先權**（0–100，預設 50）與 **Pool**（Worker 可屬於多個 pool，Job 可指定 pool）。Tags、模型親和性延後（親和性在 M3 分段之後再評估）。誰能設定優先權、Job 怎麼指定 pool，細化 API 時決定 |
 | N10 | 身分驗證（Q4） | 目標是讓合成師馬上能用、環境是內網，第一版**合成師不登入**：照上游自動帶系統帳號（`core/identity.py`），只用於顯示與篩選「我的 job」，不做權限控管（跟上游一樣，誰都能取消）。**Worker** 用一組共用的 worker token（寫在 `worker.yaml`），防止裝錯或測試用的 Worker 連上正式 Dispatcher 領走 task。**管理操作**（排空、停用、重啟 ComfyUI、調整優先權）由 Dispatcher 統一一組管理密碼，取代上游每台各一組（與 Q5 相關）。日後要個人身分再加 users 表，送出流程不變 |
-| N11 | 優先權（Q12） | **合成師送出時可以自己設定**（0–100，預設 50），由合成師之間自行協調；管理者事後也能改。送出者名稱照上游 `core/identity.py` 取 Windows 登入帳號（`os.getlogin()`），公司電腦以 AD 管理，取得的就是 AD 帳號，job 可依此辨識是誰送的 |
+| N11 | 優先權（Q12） | **合成師送出時可以自己設定**（0–100，預設 50），由合成師之間自行協調；送出後誰都能改（Farm 佇列分頁，不需要管理密碼）。送出者名稱照上游 `core/identity.py` 取 Windows 登入帳號（`os.getlogin()`），公司電腦以 AD 管理，取得的就是 AD 帳號，job 可依此辨識是誰送的 |
 | N12 | Pool（Q13） | **優先服務**：Worker 先做自己 pool 的工作（多個 pool 依順序），閒著時也做沒指定 pool 的工作；不做專屬保留 |
 | N13 | Nuke 的即時狀態（Q14） | **輪詢**：Farm 佇列頁每 2～3 秒用 `GET /jobs?updated_since=` 取得有變動的 job，只用 Nuke 內建套件 |
 | N14 | 每台的 slot（Q15） | **一個 Worker 程序管一個 ComfyUI**；多張顯卡的機器開多個 Worker（不同名稱與 port） |
@@ -252,6 +252,7 @@ id 一律是 uuid 字串，時間是 UTC ISO 8601 字串，`json` 欄位存 JSON
 | GET | `/jobs` | 列表，篩選 `submitted_by`、`status`；`updated_since` 只回傳之後有變動的（Nuke 輪詢用） |
 | GET | `/jobs/{id}` | 含所有 task（不含 `prompt` 本體，太大；要看用 `/tasks/{id}`） |
 | POST | `/jobs/{id}/cancel`、`/retry`、`/suspend`、`/resume` | `retry` 只重排 `failed`／`canceled` 的 task |
+| POST | `/jobs/{id}/priority` | `{priority}`，誰都能改（N11），同步到這個 job 的所有 task |
 | GET | `/tasks/{id}` | 含 `prompt`、attempts、目前在哪台（含 `comfyui_url`） |
 | POST | `/tasks/{id}/cancel`、`/retry` | 單段操作 |
 | GET | `/workers` | Worker 清單與狀態（機器面板用） |
@@ -270,7 +271,6 @@ Header `X-NMS-Admin-Password`。錯誤次數過多時依 IP 暫時封鎖（同�
 | DELETE | `/workers/{id}` | 移除已離線的 Worker |
 | PUT | `/workers/{id}/pools` | `{pool_ids: [...]}`，順序即優先順序 |
 | POST／PATCH／DELETE | `/pools[/{id}]` | 管理 pool |
-| POST | `/jobs/{id}/priority` | `{priority}`，同步到排隊中的 task |
 | | `/launch_config/...` | ComfyUI 啟動參數，見 8.4 |
 
 ---
@@ -398,7 +398,7 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 - Render Manager 新增分頁，每 2～3 秒用 `updated_since` 輪詢（N13）。**預設顯示全部人的 job**，可切換「只看我的」（N17）。
 - 欄位：名稱（nk 檔／node）、送出者、狀態、進度、優先權、Pool、目前在哪台、送出時間。展開看各 task（batch）與錯誤訊息。
 - 操作：取消、重試（失敗／取消的 task）、暫停／恢復。第一版不驗證身分，誰都能操作（N10）。
-- 調整優先權：送出後由送出者自己改？目前 API 只有管理者能改（7.5）。M2 先只在送出時設定，事後調整要管理密碼。
+- 調整優先權：送出後**誰都能改**（N11），Farm 佇列分頁直接編輯，不需要管理密碼。
 
 ### 9.3 M2 測試方式
 

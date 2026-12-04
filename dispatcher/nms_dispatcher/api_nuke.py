@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from . import scheduling as sch
 from .context import Context, get_ctx, iso, parse_iso
@@ -192,6 +192,22 @@ def suspend_job(job_id: str, ctx: Context = Depends(get_ctx)):
 @router.post("/jobs/{job_id}/resume")
 def resume_job(job_id: str, ctx: Context = Depends(get_ctx)):
     return _job_action(job_id, ctx, sch.resume)
+
+
+class PriorityIn(BaseModel):
+    priority: int = Field(ge=0, le=100)
+
+
+@router.post("/jobs/{job_id}/priority")
+def set_priority(job_id: str, body: PriorityIn, ctx: Context = Depends(get_ctx)):
+    """誰都能改（N11：合成師之間自行協調），同步到這個 job 的所有 task。"""
+    now = ctx.now()
+    with ctx.db.write() as s:
+        job = _get_job(s, job_id)
+        job.priority = body.priority
+        job.updated_at = now
+        s.execute(update(Task).where(Task.job_id == job_id).values(priority=body.priority, updated_at=now))
+        return _job_with_tasks(s, job)
 
 
 @router.get("/tasks/{task_id}")

@@ -12,9 +12,9 @@ from . import launch as launch_mod
 from . import scheduling as sch
 from .api_worker import effective_launch
 from .context import Context, get_ctx
-from .models import Job, LaunchConfig, Pool, Task, Worker, WorkerPool
+from .models import LaunchConfig, Pool, Task, Worker, WorkerPool
 from .security import verify_password
-from .serialize import job_dict, worker_dict
+from .serialize import worker_dict
 
 
 def require_admin(
@@ -153,23 +153,6 @@ def delete_pool(pool_id: str, ctx: Context = Depends(get_ctx)):
         s.execute(WorkerPool.__table__.delete().where(WorkerPool.pool_id == pool_id))
         s.delete(p)
         return {"ok": True}
-
-
-class PriorityIn(BaseModel):
-    priority: int = Field(ge=0, le=100)
-
-
-@router.post("/jobs/{job_id}/priority")
-def set_priority(job_id: str, body: PriorityIn, ctx: Context = Depends(get_ctx)):
-    now = ctx.now()
-    with ctx.db.write() as s:
-        job = s.get(Job, job_id)
-        if job is None:
-            raise HTTPException(404, "沒有這個 job")
-        job.priority = body.priority
-        job.updated_at = now
-        s.execute(update(Task).where(Task.job_id == job_id).values(priority=body.priority, updated_at=now))
-        return job_dict(job)
 
 
 # ---------------------------------------------------------------- 啟動參數（§8.4）

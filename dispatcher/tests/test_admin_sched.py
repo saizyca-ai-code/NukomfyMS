@@ -28,13 +28,14 @@ def test_priority_order(h):
     assert order == ["high", "mid", "low"]
 
 
-def test_admin_set_priority(h):
+def test_set_priority_no_auth(h):
     w = h.worker()
     w.register()
     a = h.submit("a").json()
     h.clock.advance(1)
     h.submit("b")
-    h.admin("POST", f"/jobs/{a['id']}/priority", json={"priority": 0})
+    r = h.client.post(f"/api/v1/jobs/{a['id']}/priority", json={"priority": 0})
+    assert r.status_code == 200 and r.json()["tasks"][0]["priority"] == 0
     assert w.lease()["prompt_id"].startswith("b")
 
 
