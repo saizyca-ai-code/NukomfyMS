@@ -43,6 +43,10 @@ NukomfyMS 保留 Nukomfy 的使用方式（Library、gizmo、共用資料夾、R
 | N13 | Nuke 的即時狀態（Q14） | **輪詢**：Farm 佇列頁每 2～3 秒用 `GET /jobs?updated_since=` 取得有變動的 job，只用 Nuke 內建套件 |
 | N14 | 每台的 slot（Q15） | **一個 Worker 程序管一個 ComfyUI**；多張顯卡的機器開多個 Worker（不同名稱與 port） |
 | N15 | 遠端管理啟動參數 | 沒有 Docker 可用，為了不必逐台連進去改，ComfyUI 的啟動參數放在 Dispatcher，由管理者遠端修改（8.4）：**共用預設＋單台覆寫**，**只能改參數與環境變數**（Python 與 ComfyUI 的位置留在本機 `worker.yaml`）；Worker 在工作空檔重啟 ComfyUI 套用，啟動失敗退回上一組能用的。M1 就做（Worker 的設定檔格式依賴它），機器面板上的編輯畫面在 M4 |
+| N16 | 直接送機器（Q1） | **保留**：送出面板的機器下拉選單多一個「Farm」，原本的機器照舊；管理者可用 `settings_overrides` 鎖定「只能送 Farm」。上游程式改動最少，Farm 有問題時也有退路 |
+| N17 | Farm 佇列的顯示範圍 | **預設顯示全部人的 job**，可切換「只看我的」：看得到整個 Farm 在忙什麼、自己排第幾，方便合成師協調優先權（N11） |
+| N18 | 重複送出與輸出覆寫檢查（Q10） | 沿用上游的判斷與對話框，只把資料來源換掉：「同一個 gizmo 還有沒有在跑的 job」改查 Dispatcher（我的、未結束的 job，比對 `metadata` 的 nk 檔與 node 名稱），「取消執行中的」改呼叫 Dispatcher；輸出覆寫檢查本來就是 Nuke 直接掃共享磁碟，不變。細節見 9.1 |
+| N19 | Nuke 版本（Q8） | 以 **Nuke 16** 為主要測試版本（Python 3.11、PySide6），之後盡量讓合成師都用 16 以上。上游支援 14.1+，Nuke 端新程式仍避開 3.10 以上才有的語法（例如 `match`），維持與上游相同的相容範圍 |
 
 ---
 
@@ -361,13 +365,46 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 
 ## 9. Nuke 端改動（草案）
 
-- **設定**：Dispatcher URL、token；可用 `settings_overrides` 由管理者統一鎖定。
-- **送出面板**：Farm 目標、分段設定（§5、§6）。
+- **設定**：Dispatcher URL（不需要 token，N10）；可用 `settings_overrides` 由管理者統一鎖定。另一個設定「只能送 Farm」（N16），管理者鎖定後機器下拉選單只剩 Farm。
+- **送出面板**：Farm 目標、優先權（N11）、Pool；分段設定在 M3（§5、§6）。
 - **Render Manager**：新增「Farm 佇列」分頁，列出 Job／Task（含尚未派出的），可取消、重試；task 開始執行後可連到原本的機器視圖。
-- **機器面板**：從 Dispatcher 讀 Worker 清單與狀態；管理者可停用、排空、重啟 ComfyUI。
+- **機器面板**：從 Dispatcher 讀 Worker 清單與狀態；管理者可停用、排空、重啟 ComfyUI（M4）。
 - **My Jobs**：本機 SQLite 記錄 Farm job。
 
 上游檔案只做接線修改，新功能寫在新模組（例如 `client/farm_api.py`、`gui/farm_*.py`），見 AGENTS.md「修改上游程式」。
+
+### 9.1 M2：送出到 Farm（不分段）
+
+沿用上游 `_submit_to` → `_run_submit_pipeline` 的整條流程，只在依賴「目標機器」的地方換成 Farm 的版本：
+
+| 上游依賴目標機器的地方 | Farm 的做法 |
+|---|---|
+| `check_machine`（`/system_stats`、Suite ping） | `GET /api/v1/ping`；沒有 online 的 Worker 時提醒（仍可送出排隊） |
+| `fetch_object_info(m.url)`（`ui_to_api`、缺節點檢查） | `GET /api/v1/object_info`（所有 online Worker 合併） |
+| `substitute_path(path, machine)` | 以「目標系統 = Windows」的虛擬機器物件轉換（N8） |
+| `_find_my_in_flight_for_gizmo(m.url, …)`（重複送出、輸入快取衝突、輸出使用中） | 改查 Dispatcher：`GET /jobs?submitted_by=<我>&status=queued,running,suspended`，比對 `metadata` 的 nk 檔與 node 名稱（N18）。選「取消執行中的」時呼叫 Dispatcher 取消並等到 `canceled` |
+| `_stop_jobs_and_wait(m.url, …)` | 同上，改呼叫 Dispatcher |
+| `post_prompt(m.url, …)` | 收集所有 batch 的 prompt，最後一次 `POST /api/v1/jobs` |
+| `collect_submit_capture(m, …)`（送出環境紀錄） | 不探測機器，只記錄 Nuke 端資訊 |
+| 輸出覆寫檢查（`utils/fs_safe`，掃共享磁碟上的檔案） | 不變：Nuke 直接讀共享磁碟（N5） |
+
+- **一次 Render = 一個 Farm job**。上游的 batch（多個 seed）每一次迭代原本是一個 prompt、各有一個 `nfy_job_id`；Farm 模式下每次迭代變成 job 裡的一個 task，`extra_data` 照上游原樣（各自的 `nfy_job_id`、`nfy_*` 欄位），所以 Suite 的任務歷史與 Render Manager 的機器視圖照舊能對上。Dispatcher 的 `jobs.nfy_job_id` 存這次送出另外產生的 id（防重複送出用）。
+- `metadata` 帶 Farm 佇列顯示與重複檢查需要的資訊：`nk_file`、`node_name`、`workflow_name`、`output_paths`、`batch_count`。
+- 本機 SQLite 照上游記錄每個 batch（機器欄位記「Farm」），另外記 farm job id；task 被派到哪台後，My Jobs 可以連到那台的機器視圖。
+- 送出成功的對話框顯示 Farm job 與目前排第幾。
+
+### 9.2 M2：Farm 佇列分頁
+
+- Render Manager 新增分頁，每 2～3 秒用 `updated_since` 輪詢（N13）。**預設顯示全部人的 job**，可切換「只看我的」（N17）。
+- 欄位：名稱（nk 檔／node）、送出者、狀態、進度、優先權、Pool、目前在哪台、送出時間。展開看各 task（batch）與錯誤訊息。
+- 操作：取消、重試（失敗／取消的 task）、暫停／恢復。第一版不驗證身分，誰都能操作（N10）。
+- 調整優先權：送出後由送出者自己改？目前 API 只有管理者能改（7.5）。M2 先只在送出時設定，事後調整要管理密碼。
+
+### 9.3 M2 測試方式
+
+- Nuke 端純邏輯（組 Farm job、重複檢查的比對）寫自動測試，不需要 Nuke。
+- 本機實跑：測試用 ComfyUI 裝上 `comfyui_suite`，以 managed Worker 接本機 Dispatcher；Nuke 16 送出，確認 Farm 佇列、Read Output。
+- 做到 Nuke 裡看得到 Farm 佇列時，開驗收 issue 請使用者測。
 
 ---
 
@@ -375,16 +412,16 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 
 | # | 議題 | 選項／說明 |
 |---|---|---|
-| Q1 | 直接送機器的原模式要不要保留 | 保留（Farm 是多一個選項）或只留 Farm |
+| Q1 | ~~直接送機器的原模式要不要保留~~ | 已決定，見 N16 |
 | Q2 | ~~混合作業系統的路徑轉換~~ | 已決定，見 N8 |
 | Q3 | ~~Dispatcher 技術堆疊與資料庫~~ | 已決定，見 N7 |
 | Q4 | ~~身分驗證~~ | 已決定，見 N10 |
 | Q5 | Suite 既有功能與 Dispatcher 重疊 | 可用狀態、重啟、每台的管理密碼：保留、改由 Dispatcher 統一，或停用 |
 | Q6 | 分段細節 | 預設段長、是否要重疊影格、seed 規則 |
 | Q7 | ~~第一版的排程功能範圍~~ | 已決定，見 N9 |
-| Q8 | Nuke 版本基準 | 上游支援 14.1+；是否以 Nuke 16（Python 3.11、PySide6）為主要測試版本 |
+| Q8 | ~~Nuke 版本基準~~ | 已決定，見 N19 |
 | Q9 | Dispatcher 部署位置 | 內部伺服器或其他 |
-| Q10 | 重複送出檢查、輸出覆寫檢查 | 上游依「目標機器的佇列」檢查，Farm 模式要改成查 Dispatcher |
+| Q10 | ~~重複送出檢查、輸出覆寫檢查~~ | 已決定，見 N18 |
 | Q11 | 共享磁碟的清理 | 輸入快取與輸出會持續累積，上游不會自動清。由誰清、保留多久（不擋 M1） |
 | Q12 | ~~優先權由誰設定~~ | 已決定，見 N11 |
 | Q13 | ~~Pool 的意思~~ | 已決定，見 N12 |
