@@ -32,8 +32,12 @@ NukomfyMS 保留 Nukomfy 的使用方式（Library、gizmo、共用資料夾、R
 | N2 | 算圖機端 | **獨立的 Worker 程式**（不放進 Suite），做法照 ComfyFarm Worker：pull + lease、5 秒心跳、心跳回應帶指令、可管理 ComfyUI 程序（managed／attach）、錯誤分類與重試 |
 | N3 | 影格分段 | **第一版就做**。只有標記為「可分段」的 workflow 才切；跨影格的模型（影片模型等）不可切 |
 | N4 | Repo | 獨立 repo，與 ComfyFarm 分開 |
-| N5 | 檔案 | 沿用 Nukomfy 的共用資料夾：Nuke 把上游算成序列放到共用的輸入快取，`NukomfyRead` 從共用路徑讀、`NukomfyWrite` 寫到共用路徑 |
+| N5 | 檔案 | 沿用 Nukomfy 的共用資料夾：Nuke 把上游算成序列放到共用的輸入快取，`NukomfyRead` 從共用路徑讀、`NukomfyWrite` 寫到共用路徑。**具體做法**：所有算圖機與合成師共用同一個網路共享磁碟（算圖機不接專案槽）；Nukomfy 的輸入快取路徑與輸出路徑範本都設在這個共享磁碟下，由管理者用 `settings_overrides` 鎖定。路徑一律用 **UNC**（`\\server\share\...`），不用磁碟代號（以服務或排程執行的 Worker／ComfyUI 看不到使用者的磁碟對應）；合成師若習慣用磁碟代號，以 Path Substitutions 轉成 UNC。執行 ComfyUI 的帳號要能寫入共享磁碟。最後寫進專案資料夾由合成師在自己的 Nuke 完成（Read Output 讀回後用 Write 輸出），專案槽的寫入紀錄就是該使用者。共享磁碟的清理見 Q11 |
 | N6 | Prompt 轉換 | 仍在 Nuke 端把 UI 格式 workflow 轉成 API 格式（上游的 `ui_to_api`）；送到 Dispatcher 的是 API 格式 prompt + `extra_data` + `prompt_id`，Worker 原封不動送進 ComfyUI。這樣 Suite 的任務歷史、進度轉送、Nuke 的 Read Output 都照舊能用 |
+| N7 | Dispatcher 技術堆疊（Q3） | Python 3.11+、**FastAPI**、Pydantic v2、**SQLAlchemy 2 + SQLite**（WAL 模式，lease 在 `BEGIN IMMEDIATE` 交易中挑選）。規模是幾十台算圖機、每台每 2～5 秒一次請求，SQLite 足夠，而且免架資料庫、好部署。SQL 寫成可攜的，日後要換 PostgreSQL 只換連線字串、lease 改用 `FOR UPDATE SKIP LOCKED` |
+| N8 | 路徑轉換（Q2） | 算圖機**全部是 Windows**，第一版**不做跨作業系統的路徑轉換**。Nuke 送出 Farm 時以「目標系統 = Windows」套用上游既有的 Path Substitutions（Nuke 在 Linux／macOS 時才有作用）；Worker 註冊時回報作業系統，Dispatcher 只派給 Windows Worker。日後若加入其他系統，再改成「Nuke 為每種系統各產生一份 prompt、Dispatcher 依 Worker 系統挑選」 |
+| N9 | 第一版排程範圍（Q7） | 基本：節點相容檢查、同一 task 在同一台失敗 2 次就排除該台、Worker 模式（active／draining／disabled）、作業系統相符。另外做**優先權**（0–100，預設 50）與 **Pool**（Worker 可屬於多個 pool，Job 可指定 pool）。Tags、模型親和性延後（親和性在 M3 分段之後再評估）。誰能設定優先權、Job 怎麼指定 pool，細化 API 時決定 |
+| N10 | 身分驗證（Q4） | 目標是讓合成師馬上能用、環境是內網，第一版**合成師不登入**：照上游自動帶系統帳號（`core/identity.py`），只用於顯示與篩選「我的 job」，不做權限控管（跟上游一樣，誰都能取消）。**Worker** 用一組共用的 worker token（寫在 `worker.yaml`），防止裝錯或測試用的 Worker 連上正式 Dispatcher 領走 task。**管理操作**（排空、停用、重啟 ComfyUI、調整優先權）由 Dispatcher 統一一組管理密碼，取代上游每台各一組（與 Q5 相關）。日後要個人身分再加 users 表，送出流程不變 |
 
 ---
 
@@ -112,7 +116,7 @@ ComfyUI + comfyui_suite（fork）── NukomfyRead／NukomfyWrite 讀寫共用�
 4. `POST` 到 Dispatcher 建立一個 Job（含 N 個 Task），本機 SQLite 記下 job 與各 task 的 `prompt_id`。
 5. Task 被 Worker 領走、送進某台 ComfyUI 之後，就是那台機器上一個正常的 Nukomfy prompt：Suite 的歷史、進度、Render Manager 的機器視圖都照舊能用。
 
-**路徑轉換**是未決問題（§10）：上游在送出時依目標機器的作業系統轉換路徑，Farm 送出時還不知道會派到哪台。
+**路徑轉換**：見 N8，第一版算圖機全是 Windows，Farm 送出一律以 Windows 為目標系統。
 
 ---
 
@@ -131,13 +135,13 @@ ComfyUI + comfyui_suite（fork）── NukomfyRead／NukomfyWrite 讀寫共用�
 職責：Job／Task 佇列、排程、Worker 登錄與心跳、管理指令、給 Nuke 的查詢與即時狀態。
 
 - **資料模型**：Job 1:n Task。Task 狀態參考 ComfyFarm：`queued → assigned → running → completed`，另有 `failed`、`canceled`、`suspended`；沒有上傳階段。
-- **排程**（參考 ComfyFarm 的 lease 設計）：Worker 有空 slot 時 `lease`，Dispatcher 在交易中挑第一個符合條件的 task（節點相容、未被排除、Worker 為 active），lease 60 秒，心跳延長，過期收回重排。排序先考慮優先權再看排隊先後；pool、tags、模型親和性是否第一版做待定。
+- **排程**（參考 ComfyFarm 的 lease 設計）：Worker 有空 slot 時 `lease`，Dispatcher 在交易中挑第一個符合條件的 task（節點相容、未被排除、Worker 為 active），lease 60 秒，心跳延長，過期收回重排。排序：pool 順序 → 優先權 → 排隊先後（範圍見 N9）。
 - **錯誤分類與重試**（參考 ComfyFarm）：`oom` 釋放記憶體後換台重試、`missing_node`／`missing_model` 標記不相容換台、`timeout` 中斷後重試一次、`worker_lost`／`comfy_crash` 重排、同一 task 在同一台失敗 2 次就排除該台、`preempted`（管理者強制中斷）重排且不算次數。
 - **API 草稿**：
   - Nuke：建立 Job、列出／查詢 Job 與 Task、取消、重試、暫停／恢復、取得 `object_info`、即時事件（WebSocket 或 long-poll）。
   - Worker：`register`、`heartbeat`、`inventory`、`lease`、task 進度、完成、失敗。
   - 管理：列出 Worker、設定模式（active／draining／disabled）、管理 ComfyUI（start／stop／restart／free）、調整優先權。
-- 技術堆疊、資料庫、身分驗證待決定（§10）。
+- 技術堆疊與資料庫見 N7；身分驗證見 N10。
 
 > 參考：ComfyFarm 設計文件的 §8（Job 生命週期、錯誤分類）、§9（排程、lease）、§10（Worker Agent）。路徑由交接說明提供，不寫進這個公開 repo。
 
@@ -176,15 +180,16 @@ ComfyUI + comfyui_suite（fork）── NukomfyRead／NukomfyWrite 讀寫共用�
 | # | 議題 | 選項／說明 |
 |---|---|---|
 | Q1 | 直接送機器的原模式要不要保留 | 保留（Farm 是多一個選項）或只留 Farm |
-| Q2 | 混合作業系統的路徑轉換 | (a) 規定共用資料夾一律用 UNC／同一種作業系統，不轉換；(b) Nuke 送出本機路徑，Worker 依 Dispatcher 上的對應規則轉換；(c) Nuke 為每種作業系統各產生一份 |
-| Q3 | Dispatcher 技術堆疊與資料庫 | 例如 Python／FastAPI + SQLite（單機、好部署）或 PostgreSQL（併發較好） |
-| Q4 | 身分驗證 | 沿用 Nukomfy 的「使用者名稱 + 管理密碼」，或發 token |
+| Q2 | ~~混合作業系統的路徑轉換~~ | 已決定，見 N8 |
+| Q3 | ~~Dispatcher 技術堆疊與資料庫~~ | 已決定，見 N7 |
+| Q4 | ~~身分驗證~~ | 已決定，見 N10 |
 | Q5 | Suite 既有功能與 Dispatcher 重疊 | 可用狀態、重啟、每台的管理密碼：保留、改由 Dispatcher 統一，或停用 |
 | Q6 | 分段細節 | 預設段長、是否要重疊影格、seed 規則 |
-| Q7 | 第一版的排程功能範圍 | 優先權、pool、tags、模型親和性哪些先做 |
+| Q7 | ~~第一版的排程功能範圍~~ | 已決定，見 N9 |
 | Q8 | Nuke 版本基準 | 上游支援 14.1+；是否以 Nuke 16（Python 3.11、PySide6）為主要測試版本 |
 | Q9 | Dispatcher 部署位置 | 內部伺服器或其他 |
 | Q10 | 重複送出檢查、輸出覆寫檢查 | 上游依「目標機器的佇列」檢查，Farm 模式要改成查 Dispatcher |
+| Q11 | 共享磁碟的清理 | 輸入快取與輸出會持續累積，上游不會自動清。由誰清、保留多久（不擋 M1） |
 
 ---
 
