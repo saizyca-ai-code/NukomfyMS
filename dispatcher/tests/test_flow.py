@@ -335,3 +335,14 @@ def test_last_worker_shown_after_finish(h):
     assert j["tasks"][0]["last_worker"]["name"] == "render-01"
     lst = h.client.get("/api/v1/jobs", params={"with_tasks": 1}).json()["jobs"][0]
     assert lst["tasks"][0]["last_worker"]["name"] == "render-01"
+
+
+def test_worker_list_shows_running_job(h):
+    w = h.worker("render-01")
+    w.register()
+    job = h.submit().json()
+    got = w.lease()
+    w.post(f"/tasks/{got['task_id']}/started", json={})
+    ws = h.client.get("/api/v1/workers").json()["workers"]
+    t = ws[0]["task"]
+    assert t["job_id"] == job["id"] and t["job_name"] == job["name"] and "submitted_by" in t

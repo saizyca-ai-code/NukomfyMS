@@ -2,7 +2,7 @@
 
 Designed to be embedded as a tab inside SettingsPanel.
 """
-# Modified by NukomfyMS: Farm 管理的機器不從這裡重啟，改在 Render Nodes（docs/DESIGN.md N24）
+# Modified by NukomfyMS: Farm 管理的機器不從這裡重啟，改在 Render Nodes（docs/DESIGN.md N24）；有 Farm 時說明算圖機在哪裡看（N28）
 
 import logging
 
@@ -371,6 +371,16 @@ class MachinesTab(QtWidgets.QWidget):
         hint.setWordWrap(True)
         hint.setStyleSheet('color:#666;font-size:11px;')
         root.addWidget(hint)
+        # NukomfyMS：有 Farm 時說明 Farm 的算圖機不在這裡（N28）
+        from Nukomfy.farm import target as _farm_target
+        if _farm_target.farm_enabled():
+            farm_hint = QtWidgets.QLabel(
+                'Farm render nodes are not listed here: see Render Manager > Farm > '
+                'Render Nodes. This list is only for sending a job straight to one '
+                'machine, outside the Farm.')
+            farm_hint.setWordWrap(True)
+            farm_hint.setStyleSheet('color:#e0a030;font-size:11px;')
+            root.insertWidget(0, farm_hint)
 
         # Restore saved column widths & persist on resize
         ui_state.restore_column_widths('machines_tab', self.table)

@@ -465,7 +465,40 @@ def attach(panel, tabs):
     tabs.addTab(tab, 'Farm')
     panel._farm_tab = tab
     panel._farm_queue = tab.jobs
+    update_upstream_tab(panel)
+    # Settings 關掉後上游會呼叫 reconcile_machines；加了或拿掉機器時跟著顯示／隱藏
+    orig = getattr(panel, 'reconcile_machines', None)
+    if orig is not None:
+        def _reconcile(*a, **k):
+            r = orig(*a, **k)
+            update_upstream_tab(panel)
+            return r
+        panel.reconcile_machines = _reconcile
     return tab.jobs
+
+
+def upstream_tab_needed():
+    """上游的 Render Manager 分頁（直送機器的清單）要不要顯示（N28）。"""
+    if target.farm_only():
+        return False
+    from Nukomfy.client.machines import machine_manager
+    return bool(machine_manager.enabled_machines)
+
+
+def update_upstream_tab(panel):
+    """Machines 清單沒有機器、或只能送 Farm 時，隱藏上游的 Render Manager 分頁並切到 Farm。"""
+    tabs = getattr(panel, '_main_tabs', None)
+    tab = getattr(panel, '_farm_tab', None)
+    if tabs is None or tab is None or not hasattr(tabs, 'setTabVisible'):
+        return
+    show = upstream_tab_needed()
+    try:
+        was_current = tabs.currentIndex() == 0
+        tabs.setTabVisible(0, show)
+        if not show and was_current:  # 隱藏目前分頁時 Qt 會跳到下一個，改成跳到 Farm
+            tabs.setCurrentWidget(tab)
+    except RuntimeError:
+        pass
 
 
 def focus(panel, machine_id):

@@ -1,13 +1,17 @@
 """送出面板的 Farm 選項（docs/DESIGN.md §9.1、N16）。
 
 在機器清單上方加一列：選「Farm」或「指定機器」，Farm 時可設優先權與 Pool。
-管理者用 settings_overrides 鎖 `farm_only` 時，只剩 Farm，機器清單隱藏。
+選 Farm 時下方顯示 Farm 算圖機的唯讀清單，選指定機器才顯示上游的機器表格（N28）。
+管理者用 settings_overrides 鎖 `farm_only`、或 Settings > Machines 沒有機器時，
+只剩 Farm，不顯示指定機器。
 上游 `submit_panel.py` 只呼叫 `attach()`／`detach()` 與幾個查詢函式。
 """
 
 import logging
 
-from Nukomfy.utils.qt_compat import QtWidgets, QtCore
+import datetime
+
+from Nukomfy.utils.qt_compat import QtWidgets, QtCore, QtGui
 from Nukomfy.gui import _dialogs
 from Nukomfy.gui._theme import apply_window_chrome
 from Nukomfy.gui.ui_state import center_on_screen
@@ -24,6 +28,8 @@ _DIM = 'color:#888;'
 _OK = 'color:#8bc34a;'
 _WARN = 'color:#e0a030;'
 _ERR = 'color:#e05050;'
+
+POLL_MS = 5000
 
 
 class _CallThread(QtCore.QThread):
@@ -69,13 +75,16 @@ _orphans = []
 
 class FarmTargetBar(QtWidgets.QGroupBox):
     modeChanged = QtCore.Signal(bool)  # True = Farm
+    nodesFetched = QtCore.Signal(object)  # list_workers() 的結果；連不到時 None
+    poolChanged = QtCore.Signal()
 
-    def __init__(self, farm_only=False, parent=None):
+    def __init__(self, farm_only=False, allow_machine=True, parent=None):
         super().__init__('Target', parent)
         self.setStyleSheet(_GROUP_STYLE)
         self._farm_only = farm_only
         self._thread = None
         self.last_status = None
+        self.last_workers = None
 
         lay = QtWidgets.QHBoxLayout(self)
         lay.setContentsMargins(10, 0, 10, 8)
@@ -110,6 +119,7 @@ class FarmTargetBar(QtWidgets.QGroupBox):
             'Only render nodes in this pool take the job.\n'
             '"Any" lets every node take it.')
         self._pool.setMinimumWidth(120)
+        self._pool.currentIndexChanged.connect(lambda _i: self.poolChanged.emit())
         lay.addWidget(self._pool)
 
         # 影格分段（§6、N20）：workflow 標成可分段才顯示
@@ -137,6 +147,9 @@ class FarmTargetBar(QtWidgets.QGroupBox):
         if farm_only:
             self._rb_machine.hide()
             self._rb_farm.setEnabled(False)
+        elif not allow_machine:
+            # Settings > Machines 沒有機器：沒有別的可選（N28）
+            self._rb_machine.hide()
 
         self._group = QtWidgets.QButtonGroup(self)
         self._group.addButton(self._rb_farm)
@@ -169,6 +182,9 @@ class FarmTargetBar(QtWidgets.QGroupBox):
         self._chunk_info.setText(text)
         self._chunk_info.setStyleSheet(_WARN if warn else _DIM)
 
+    def pool_id(self):
+        return self._pool.currentData() or ''
+
     def set_farm_selected(self, on):
         if self._farm_only:
             return
@@ -179,6 +195,8 @@ class FarmTargetBar(QtWidgets.QGroupBox):
         for w in (self._priority, self._pool, self._chunk):
             w.setEnabled(on)
         self.modeChanged.emit(on)
+        if on and self._thread is None:
+            self.refresh()
 
     # ------------------------------------------------------------------
     def refresh(self):
@@ -188,8 +206,9 @@ class FarmTargetBar(QtWidgets.QGroupBox):
         def _fetch():
             from Nukomfy.farm.compat import check_machine
             reach = check_machine(None, client=c)
-            pools = c.list_pools() if reach.get('online') else []
-            return reach, pools
+            if not reach.get('online'):
+                return reach, [], None
+            return reach, c.list_pools(), c.list_workers()
 
         self._thread = _CallThread(_fetch, self)
         self._thread.done.connect(self._on_fetched)
@@ -198,9 +217,11 @@ class FarmTargetBar(QtWidgets.QGroupBox):
     def _on_fetched(self, ok, value):
         self._thread = None
         if not ok:
-            value = ({'online': False, 'error': str(value)}, [])
-        reach, pools = value
+            value = ({'online': False, 'error': str(value)}, [], None)
+        reach, pools, workers = value
         self.last_status = reach
+        self.last_workers = workers
+        self.nodesFetched.emit(workers)
         if not reach.get('online'):
             self._status.setText('Farm unreachable')
             self._status.setStyleSheet(_ERR)
@@ -223,9 +244,128 @@ class FarmTargetBar(QtWidgets.QGroupBox):
 
     def stop(self):
         self._thread = _stop(self._thread)
-        timer = getattr(self, '_chunk_timer', None)
-        if timer is not None:
-            timer.stop()
+        for name in ('_chunk_timer', '_poll_timer'):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                timer.stop()
+
+    def start_polling(self):
+        """選 Farm 而且看得到時，每 5 秒更新一次狀態與算圖機清單。"""
+        self._poll_timer = QtCore.QTimer(self)
+        self._poll_timer.setInterval(POLL_MS)
+
+        def _tick():
+            if self._thread is None and self.farm_selected() and self.isVisible():
+                self.refresh()
+
+        self._poll_timer.timeout.connect(_tick)
+        self._poll_timer.start()
+
+
+# ----------------------------------------------------------------------
+# 送出面板的 Farm 算圖機清單（唯讀，N28）
+# ----------------------------------------------------------------------
+_NODE_COLS = ('Name', 'Status', 'Task', 'GPU', 'VRAM free', 'Pools')
+_NODE_WIDTHS = (130, 110, 260, 220, 110, 120)
+
+
+def node_state(w):
+    """(文字, 顏色)：offline／disabled／draining／ComfyUI 狀態／busy／idle。"""
+    if w.get('status') != 'online':
+        return 'offline', '#e05050'
+    mode = w.get('mode') or 'active'
+    if mode != 'active':
+        return mode, '#e0a030' if mode == 'draining' else '#888888'
+    cs = w.get('comfyui_state') or ''
+    if cs and cs != 'running':
+        return 'ComfyUI {}'.format(cs), '#e0a030' if cs in ('starting', 'stopping') else '#e05050'
+    if w.get('task'):
+        return 'busy', '#4fc3f7'
+    return 'idle', '#8bc34a'
+
+
+def node_task_text(t):
+    if not t:
+        return ''
+    name = t.get('job_name') or t.get('job_id', '')[:8]
+    who = ' ({})'.format(t['submitted_by']) if t.get('submitted_by') else ''
+    frames = ''
+    if t.get('frame_first') is not None and t.get('frame_last') is not None:
+        frames = ' · {}-{}'.format(t['frame_first'], t['frame_last'])
+    return '{}{}{} · {:d}%'.format(name, who, frames, int(round((t.get('progress') or 0) * 100)))
+
+
+def nodes_in_pool(workers, pool_id):
+    if not pool_id:
+        return list(workers or [])
+    return [w for w in workers or [] if any(p.get('id') == pool_id for p in w.get('pools') or [])]
+
+
+class FarmNodeList(QtWidgets.QGroupBox):
+    """選 Farm 時取代上游機器表格的唯讀清單；資料由 FarmTargetBar 定時抓。"""
+
+    def __init__(self, bar, parent=None):
+        super().__init__('Render Nodes', parent)
+        from Nukomfy.gui import farm_nodes
+        self.setStyleSheet(_GROUP_STYLE)
+        self._bar = bar
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(10, 0, 10, 10)
+        head = QtWidgets.QHBoxLayout()
+        self._info = QtWidgets.QLabel('Checking…')
+        self._info.setStyleSheet(_DIM)
+        head.addWidget(self._info, 1)
+        hint = QtWidgets.QLabel('Manage nodes in Render Manager > Farm > Render Nodes')
+        hint.setStyleSheet('color:#666;font-size:11px;')
+        head.addWidget(hint)
+        lay.addLayout(head)
+        self._tree = QtWidgets.QTreeWidget()
+        self._tree.setColumnCount(len(_NODE_COLS))
+        self._tree.setHeaderLabels(list(_NODE_COLS))
+        self._tree.setRootIsDecorated(False)
+        self._tree.setAlternatingRowColors(True)
+        self._tree.setSelectionMode(QtWidgets.QAbstractItemView.NoSelection)
+        self._tree.setFocusPolicy(QtCore.Qt.NoFocus)
+        self._tree.setStyleSheet(farm_nodes._TREE_STYLE)
+        for i, wd in enumerate(_NODE_WIDTHS):
+            self._tree.setColumnWidth(i, wd)
+        lay.addWidget(self._tree, 1)
+        bar.nodesFetched.connect(self._render)
+        bar.poolChanged.connect(lambda: self._render(bar.last_workers))
+
+    def _render(self, workers):
+        from Nukomfy.gui import farm_nodes
+        tree = self._tree
+        tree.clear()
+        if workers is None:
+            self._info.setText('Farm unreachable')
+            self._info.setStyleSheet(_ERR)
+            return
+        pool = self._bar.pool_id()
+        shown = nodes_in_pool(workers, pool)
+        idle = sum(1 for w in shown if node_state(w)[0] == 'idle')
+        self._info.setText('{} node{}{} · {} idle · updated {}'.format(
+            len(shown), '' if len(shown) == 1 else 's',
+            ' in this pool' if pool else '', idle, datetime.datetime.now().strftime('%H:%M:%S')))
+        self._info.setStyleSheet(_DIM if shown else _WARN)
+        for w in shown:
+            it = QtWidgets.QTreeWidgetItem()
+            it.setText(0, w.get('name', ''))
+            text, color = node_state(w)
+            it.setText(1, text)
+            it.setForeground(1, QtGui.QBrush(QtGui.QColor(color)))
+            task = node_task_text(w.get('task'))
+            it.setText(2, task)
+            it.setToolTip(2, task)
+            gpu, vram = farm_nodes._gpu_text(w)
+            it.setText(3, gpu)
+            it.setToolTip(3, gpu)
+            it.setText(4, vram)
+            it.setText(5, ', '.join(p.get('name') or p.get('id') for p in w.get('pools') or []))
+            if text in ('offline', 'disabled'):
+                for c in (0, 2, 3, 4, 5):
+                    it.setForeground(c, QtGui.QBrush(QtGui.QColor('#777')))
+            tree.addTopLevelItem(it)
 
 
 # ----------------------------------------------------------------------
@@ -237,18 +377,24 @@ def attach(panel, top_lay, machines_grp, refresh_btn=None):
     if not target.farm_enabled():
         return None
     only = target.farm_only()
-    bar = FarmTargetBar(farm_only=only, parent=panel)
+    from Nukomfy.client.machines import machine_manager
+    has_machines = bool(machine_manager.enabled_machines)
+    bar = FarmTargetBar(farm_only=only, allow_machine=has_machines, parent=panel)
     top_lay.insertWidget(0, bar)
+    nodes = FarmNodeList(bar, parent=panel)
+    top_lay.insertWidget(top_lay.indexOf(machines_grp), nodes)
 
     def _apply(on):
-        machines_grp.setEnabled(not on)
+        # 選 Farm 看 Farm 算圖機，選指定機器才看上游的機器表格（N28）
+        nodes.setVisible(on)
+        machines_grp.setVisible(not on)
 
     bar.modeChanged.connect(_apply)
-    if only:
-        machines_grp.hide()
     _apply(bar.farm_selected())
     panel._farm_bar = bar
+    panel._farm_nodes = nodes
     bar.refresh()
+    bar.start_polling()
     QtCore.QTimer.singleShot(0, lambda: _init_chunking(panel, bar))
     return bar
 

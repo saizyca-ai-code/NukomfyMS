@@ -311,11 +311,18 @@ def list_workers(ctx: Context = Depends(get_ctx)):
             t.lease_worker_id: t
             for t in s.scalars(select(Task).where(Task.status.in_(("assigned", "running"))))
         }
+        jobs = {}
+        job_ids = {t.job_id for t in held.values()}
+        if job_ids:
+            jobs = {j.id: j for j in s.scalars(select(Job).where(Job.id.in_(job_ids)))}
         out = []
         for w in workers:
             d = worker_dict(w, memberships.get(w.id))
             t = held.get(w.id)
-            d["task"] = {"id": t.id, "job_id": t.job_id, "progress": t.progress, "status": t.status} if t else None
+            j = jobs.get(t.job_id) if t else None
+            d["task"] = {"id": t.id, "job_id": t.job_id, "progress": t.progress, "status": t.status,
+                         "frame_first": t.frame_first, "frame_last": t.frame_last,
+                         "job_name": j.name if j else "", "submitted_by": j.submitted_by if j else ""} if t else None
             out.append(d)
         return {"workers": out}
 
