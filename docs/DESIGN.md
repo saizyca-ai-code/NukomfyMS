@@ -52,6 +52,8 @@ NukomfyMS 保留 Nukomfy 的使用方式（Library、gizmo、共用資料夾、R
 | N22 | Nuke 端的管理密碼 | **第一次做管理操作時詢問，記在記憶體到關 Nuke**，不寫進任何檔案（同上游每台機器管理密碼的做法）。密碼錯誤時清掉重問 |
 | N23 | 逾時 | **第一版不做自動逾時**：卡住的 task 由人在 Farm 分頁取消或重試。§7 的 `timeout` 分類延後 |
 | N24 | Suite 與 Dispatcher 重疊的管理功能（Q5） | **由 Dispatcher 統一管理**：Worker 管的機器上，Suite 的可用狀態、重啟、每台管理密碼停用，改在 Render Nodes 操作（排空／停用、重啟 ComfyUI）。直接送機器（N16）仍可用，只是那台的管理功能交給 Dispatcher。做法見 §9.4 |
+| N26 | 啟動參數的編輯方式 | **照命令列寫**（跟 bat 裡 `main.py` 後面一樣），不用手寫 JSON：共用預設與單台各一個文字框，單台疊在共用之上、同一個選項以單台為準；單台可勾「不用共用預設」；`!--選項` 拿掉共用預設的單一項；環境變數一行一個 `NAME=VALUE`。只改 Nuke 的對話框，Dispatcher 的 `{args, env}` 格式不變。一個選項只能帶一個值（ComfyUI 少數可帶多個值的選項第一版不支援） |
+| N27 | 新增 workflow 的節點資訊來源 | **有設定 Farm 時，Dispatcher 也是來源**（`/api/v1/object_info/{type}`，合併所有在線算圖機的節點），Settings > Machines 可以空著。Machines 清單有機器時兩邊都查 |
 | N25 | 安裝用的版本放 `dist/` | 使用者要裝到算圖機與合成師電腦的版本，由 `tools/build_dist.py` 從 repo 組出 `dist/`（不進 git），一眼看得出哪份是正式要用的。上游原始碼只留在 `main` 的第一個 commit 比對用，不另外放副本 |
 
 ---
@@ -459,7 +461,8 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 - **Worker**：`task.py` 的 `classify_rejection`（prompt 驗證錯誤分成 missing_node／missing_model／invalid_input）與 `is_oom`；記憶體不足時先 `POST /free` 再回報；缺節點／模型後重新回報 inventory；managed 模式啟動 ComfyUI 時加 `NUKOMFYMS_WORKER`。
 - **Suite**：`server/farm.py`、`routes.py`（ping 的 `farm_worker`、可用狀態與重啟回 409）、`web/modal.js`、`web/sidebar_tab.js`。
 - **Nuke**：`farm/admin.py`（管理密碼記在記憶體）、`farm/api.py` 的管理 API、`gui/farm_nodes.py`（Render Nodes 子分頁、Pools 與 Launch config 對話框）、`gui/farm_queue.py`（`FarmTab` 子分頁、task 顯示最後在哪台算）、上游 `machines_panel.py` 的 Reboot 改提示。
-- **啟動參數編輯**：以 JSON 編輯 `{"args": {...}, "env": {...}}`，單台時顯示合併後的命令列；介面文字照上游用英文。
+- **啟動參數編輯**（N26）：`farm/launch_text.py` 把命令列文字與 `{args, env}` 互轉；「不用共用預設」存成單台覆寫把共用預設的每一項設 null，讀回時看到每一項都被拿掉或改掉就勾起來。單台時顯示合併後的命令列；介面文字照上游用英文。
+- **新增 workflow 不需要 Machines 清單**（N27）：上游 `gui/add_workflow_parser.py` 的 `_find_online_servers` 多查 `farm/compat.object_info_source()`（Dispatcher 連得到且有 online 的算圖機時回傳 `<Dispatcher>/api/v1`）；都沒有時的錯誤訊息改成說明 Farm 也沒有在線的算圖機。
 
 ---
 
@@ -505,3 +508,4 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 - **M3（2026-12-04）**：影格分段（§6.1）。驗證：Nuke 端 22 個自動測試（新增 7 個分段測試）；Nuke 16 實跑：開使用者的測試 .nk，走真的送出面板流程送 124 格、段長 30，產生 5 個 task，兩台 Worker（本機兩個 ComfyUI）同時算，輸出 1–124 格完整、本機紀錄每段一筆且範圍正確；Add Workflow 的 Farm 區塊讀寫正確。多台實機測試待使用者有第二台算圖機時再驗。
 
 - **M4（2026-12-04，待驗收）**：算圖機管理與錯誤細分（§9.4.1）。驗證：Dispatcher 39 個自動測試（新增記憶體不足換台、缺模型／節點不算次數且全部排除後失敗、最後在哪台算）；Worker 12 個（新增錯誤分類 4 個、假 ComfyUI 的記憶體不足與缺模型整合測試、managed 模式的環境變數）；Nuke 端 26 個（新增管理密碼與管理 API）；Nuke 16 實跑：Render Nodes 列出兩台、排空／恢復（密碼只問一次）、Free memory、Pool 指派、啟動參數預覽、Suite 對 Farm 機器拒絕重啟（409）、已結束的 task 顯示在哪台算。
+  - 驗收回饋（2026-12-04）：啟動參數改成命令列寫法（N26）；Machines 清單空著也能新增 workflow（N27）。Nuke 端自動測試 37 個；Nuke 16 實跑：Machines 清單空著時從 Farm 取到節點資訊、Farm 連不到時的訊息、共用預設與單台（不用共用預設、`!--` 拿掉單一項）存檔後的合併命令列、錯誤寫法的提示。

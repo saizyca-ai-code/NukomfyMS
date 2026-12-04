@@ -123,3 +123,21 @@ def suite_farm_worker(machine_url):
     except Exception:
         return ''
     return str(payload.get('farm_worker') or '')
+
+
+def object_info_source(timeout=2.0):
+    """新增 workflow／Sync Parameters 的節點資訊來源（上游 `_find_online_servers` 用）。
+
+    有設定 Farm、Dispatcher 連得到且有 online 的算圖機時，回傳 Farm 虛擬機器的
+    網址（`<Dispatcher>/api/v1`，`/object_info/{type}` 是合併後的節點資訊）；
+    否則回傳空字串。
+    """
+    if not target.farm_enabled():
+        return ''
+    try:
+        p = target.client(timeout=timeout).ping(timeout=timeout) or {}
+    except Exception:
+        return ''
+    if not p.get('ok') or not int(p.get('workers_online') or 0):
+        return ''
+    return target.FarmMachine().url

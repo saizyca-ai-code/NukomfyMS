@@ -7,7 +7,6 @@
 """
 
 import datetime
-import json
 import logging
 
 from Nukomfy.utils.qt_compat import QtWidgets, QtCore, QtGui
@@ -15,6 +14,7 @@ from Nukomfy.gui import _dialogs
 from Nukomfy.gui._theme import apply_window_chrome
 from Nukomfy.gui.farm_submit import _CallThread, _stop
 from Nukomfy.farm import admin as farm_admin
+from Nukomfy.farm import launch_text
 from Nukomfy.farm import target
 from Nukomfy.farm.api import FarmError
 
@@ -492,56 +492,86 @@ class PoolsDialog(QtWidgets.QDialog):
 # ----------------------------------------------------------------------
 # 啟動參數（§8.4）
 # ----------------------------------------------------------------------
-_LAUNCH_HELP = (
-    'ComfyUI launch arguments as JSON. "args" uses the option as the key:\n'
-    '  "--port": "8188"  (option with a value)\n'
-    '  "--lowvram": true  (flag)\n'
-    '  "--cuda-device": null  (per node only: drop the shared default)\n'
-    '"env" holds environment variables the same way.\n'
-    '--listen, --disable-auto-launch and --disable-assets are always added.')
+_ARGS_HELP = (
+    'Write the ComfyUI options the same way as after main.py in a .bat file, e.g.\n'
+    '    --lowvram --cuda-device 0 --port 8199\n'
+    'Put a value with spaces in double quotes. --listen, --disable-auto-launch and\n'
+    '--disable-assets are always added; --port defaults to 8188.')
+_ARGS_HELP_NODE = (
+    'Options for this node only. They are added to the shared default; the same\n'
+    'option here wins. Write !--option to drop one shared option on this node.')
+_ENV_HELP = 'One NAME=VALUE per line (optional).'
 
 
 class LaunchConfigDialog(QtWidgets.QDialog):
-    """選範圍（共用預設或單台），以 JSON 編輯；單台時可預覽合併後的命令列、立刻套用。"""
+    """選範圍（共用預設或單台），參數照命令列寫；單台時預覽合併後的命令列、可立刻套用。"""
 
     def __init__(self, client, workers, selected=None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle('ComfyUI launch config')
-        self.setMinimumSize(640, 520)
+        self.setWindowTitle('ComfyUI launch options')
+        self.setMinimumSize(680, 560)
         apply_window_chrome(self)
         self._c = client
+        self._default = {'args': {}, 'env': {}}
         self._workers = [w for w in workers if w.get('comfyui_mode') == 'managed']
         lay = QtWidgets.QVBoxLayout(self)
+        mono = QtGui.QFont('Consolas', 10)
 
         row = QtWidgets.QHBoxLayout()
-        row.addWidget(QtWidgets.QLabel('Scope'))
+        row.addWidget(QtWidgets.QLabel('Apply to'))
         self._scope = QtWidgets.QComboBox()
-        self._scope.addItem('Shared default (all nodes)', '')
+        self._scope.addItem('All render nodes (shared default)', '')
         for w in self._workers:
-            self._scope.addItem('Node: {}'.format(w.get('name', '')), w['id'])
+            self._scope.addItem('Only {}'.format(w.get('name', '')), w['id'])
         if selected and selected.get('comfyui_mode') == 'managed':
             self._scope.setCurrentIndex(max(0, self._scope.findData(selected['id'])))
         self._scope.currentIndexChanged.connect(self._load)
         row.addWidget(self._scope, 1)
         lay.addLayout(row)
 
-        help_lbl = QtWidgets.QLabel(_LAUNCH_HELP)
-        help_lbl.setStyleSheet('color:#888;font-size:11px;')
-        lay.addWidget(help_lbl)
-        self._edit = QtWidgets.QPlainTextEdit()
-        self._edit.setFont(QtGui.QFont('Consolas', 10))
-        lay.addWidget(self._edit, 2)
+        # 單台時：共用預設（唯讀）與「不用共用預設」
+        self._shared_box = QtWidgets.QWidget()
+        sb = QtWidgets.QVBoxLayout(self._shared_box)
+        sb.setContentsMargins(0, 4, 0, 0)
+        self._shared_lbl = QtWidgets.QLabel()
+        self._shared_lbl.setWordWrap(True)
+        self._shared_lbl.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self._shared_lbl.setStyleSheet('color:#aaa;')
+        sb.addWidget(self._shared_lbl)
+        self._ignore = QtWidgets.QCheckBox('Do not use the shared default on this node')
+        sb.addWidget(self._ignore)
+        lay.addWidget(self._shared_box)
 
-        lay.addWidget(QtWidgets.QLabel('Effective command line (this node)'))
+        lay.addWidget(QtWidgets.QLabel('ComfyUI options'))
+        self._help = QtWidgets.QLabel()
+        self._help.setStyleSheet('color:#888;font-size:11px;')
+        lay.addWidget(self._help)
+        self._args = QtWidgets.QPlainTextEdit()
+        self._args.setFont(mono)
+        self._args.setPlaceholderText('--lowvram --cuda-device 0')
+        lay.addWidget(self._args, 2)
+
+        lay.addWidget(QtWidgets.QLabel('Environment variables'))
+        env_help = QtWidgets.QLabel(_ENV_HELP)
+        env_help.setStyleSheet('color:#888;font-size:11px;')
+        lay.addWidget(env_help)
+        self._env = QtWidgets.QPlainTextEdit()
+        self._env.setFont(mono)
+        self._env.setPlaceholderText('CUDA_VISIBLE_DEVICES=0')
+        self._env.setMaximumHeight(80)
+        lay.addWidget(self._env, 1)
+
+        self._preview_lbl = QtWidgets.QLabel('Command line on this node (after saving)')
+        lay.addWidget(self._preview_lbl)
         self._preview = QtWidgets.QPlainTextEdit()
         self._preview.setReadOnly(True)
         self._preview.setFont(QtGui.QFont('Consolas', 9))
-        self._preview.setMaximumHeight(110)
+        self._preview.setMaximumHeight(100)
         lay.addWidget(self._preview, 1)
 
         bb = QtWidgets.QHBoxLayout()
         self._save_btn = QtWidgets.QPushButton('Save')
-        self._save_btn.setToolTip('Nodes restart ComfyUI with the new arguments once their current task is done.')
+        self._save_btn.setToolTip('Nodes restart ComfyUI with the new options once their current task is done.')
         self._save_btn.clicked.connect(self._save)
         bb.addWidget(self._save_btn)
         self._apply_btn = QtWidgets.QPushButton('Apply now')
@@ -558,29 +588,51 @@ class LaunchConfigDialog(QtWidgets.QDialog):
     def _wid(self):
         return self._scope.currentData() or None
 
+    def _set_enabled(self, on):
+        for w in (self._args, self._env, self._ignore, self._save_btn):
+            w.setEnabled(on)
+
     def _load(self, *_a):
         wid = self._wid()
 
         def _run(pw):
-            cfg = self._c.get_launch(pw, wid)
+            default = self._c.get_launch(pw, None)
+            cfg = self._c.get_launch(pw, wid) if wid else default
             eff = self._c.effective_launch(pw, wid) if wid else None
-            return cfg, eff
+            return default, cfg, eff
 
         r = run_admin(self, _run)
         if r is None:
-            self._edit.setPlainText('')
-            self._edit.setEnabled(False)
+            self._args.setPlainText('')
+            self._env.setPlainText('')
+            self._set_enabled(False)
             return
-        cfg, eff = r
-        self._edit.setEnabled(True)
-        self._edit.setPlainText(json.dumps({'args': cfg.get('args') or {}, 'env': cfg.get('env') or {}},
-                                           indent=2, ensure_ascii=False))
-        self._show_effective(eff)
+        default, cfg, eff = r
+        self._default = {'args': default.get('args') or {}, 'env': default.get('env') or {}}
+        cfg = {'args': cfg.get('args') or {}, 'env': cfg.get('env') or {}}
+        self._set_enabled(True)
+        self._shared_box.setVisible(bool(wid))
+        self._preview_lbl.setVisible(bool(wid))
+        self._preview.setVisible(bool(wid))
         self._apply_btn.setEnabled(bool(wid))
+        self._help.setText(_ARGS_HELP_NODE if wid else _ARGS_HELP)
+        if wid:
+            shared = launch_text.format_args(self._default['args']) or '(none)'
+            env = launch_text.format_env(self._default['env']).replace('\n', ', ')
+            self._shared_lbl.setText('Shared default: {}{}'.format(shared, '   env: ' + env if env else ''))
+            ignore = launch_text.ignores_shared(self._default, cfg)
+            self._ignore.setChecked(ignore)
+            if ignore:
+                cfg = launch_text.strip_shared_removals(self._default, cfg)
+        else:
+            self._ignore.setChecked(False)
+        self._args.setPlainText(launch_text.format_args(cfg['args']))
+        self._env.setPlainText(launch_text.format_env(cfg['env']))
+        self._show_effective(eff)
 
     def _show_effective(self, eff):
         if not eff:
-            self._preview.setPlainText('(choose a node to see its merged command line)')
+            self._preview.setPlainText('')
             return
         lines = ['main.py ' + ' '.join(eff.get('argv') or [])]
         if eff.get('env'):
@@ -593,14 +645,13 @@ class LaunchConfigDialog(QtWidgets.QDialog):
 
     def _parse(self):
         try:
-            data = json.loads(self._edit.toPlainText() or '{}')
-        except ValueError as e:
-            _dialogs.warn(self, 'Launch config', 'Not valid JSON:\n{}'.format(e))
+            data = {'args': launch_text.parse_args(self._args.toPlainText()),
+                    'env': launch_text.parse_env(self._env.toPlainText())}
+        except launch_text.LaunchTextError as e:
+            _dialogs.warn(self, 'Launch options', str(e))
             return None
-        if not isinstance(data, dict) or not isinstance(data.get('args', {}), dict) \
-                or not isinstance(data.get('env', {}), dict):
-            _dialogs.warn(self, 'Launch config', 'Use {"args": {...}, "env": {...}}.')
-            return None
+        if self._wid() and self._ignore.isChecked():
+            data = launch_text.with_shared_removed(self._default, data)
         return data
 
     def _save(self):
@@ -617,7 +668,7 @@ class LaunchConfigDialog(QtWidgets.QDialog):
         if r is not None:
             if isinstance(r, dict):
                 self._show_effective(r)
-            _dialogs.inform(self, 'Launch config',
+            _dialogs.inform(self, 'Launch options',
                             'Saved. Nodes restart ComfyUI with it after their current task.')
 
     def _apply_now(self):
@@ -629,4 +680,4 @@ class LaunchConfigDialog(QtWidgets.QDialog):
                         QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
             return
         if run_admin(self, lambda pw: self._c.apply_launch(pw, wid, now=True)) is not None:
-            _dialogs.inform(self, 'Launch config', 'The node is restarting ComfyUI.')
+            _dialogs.inform(self, 'Launch options', 'The node is restarting ComfyUI.')

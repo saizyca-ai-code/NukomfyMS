@@ -40,15 +40,12 @@ uv sync
 
    API 文件：`http://<host>:8700/docs`。
 
-4. 設定 ComfyUI 的共用啟動參數（§8.4），例如：
+4. （選用）ComfyUI 的啟動參數（§8.4、N26）：沒設定時算圖機用 port 8188，另外一律加 `--listen --disable-auto-launch --disable-assets`。
+   要改的話在 Nuke：Render Manager > Farm > Render Nodes > **Launch config…**，照 bat 裡 `main.py` 後面的寫法填，例如 `--port 8199 --lowvram`。
+   可以設全部算圖機共用，也可以單台另外設定。
 
-   ```powershell
-   # body 先存成 UTF-8 檔再送（中文與反斜線比較不會出錯）
-   curl.exe --noproxy '*' -X PUT -H "X-NMS-Admin-Password: <密碼>" -H "Content-Type: application/json" `
-     --data-binary "@launch.json" http://127.0.0.1:8700/api/v1/admin/launch_config/default
-   ```
-
-   `launch.json`：`{"args": {"--port": "8188", "--output-directory": "\\\\server\\share\\out", "--windows-standalone-build": true}, "env": {}}`
+   不透過 Nuke 時也可以直接呼叫管理 API（`PUT /api/v1/admin/launch_config/default`，header `X-NMS-Admin-Password`，
+   body `{"args": {"--port": "8199"}, "env": {}}`），格式見 DESIGN.md §8.4。
 
 ## API 摘要
 
