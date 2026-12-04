@@ -1,0 +1,66 @@
+"""各 API 共用的狀態：設定、資料庫、時鐘、object_info 快取。"""
+
+from __future__ import annotations
+
+import gzip
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+from fastapi import Request
+from sqlalchemy import select
+
+from .config import Settings
+from .db import Database, utcnow
+from .models import ObjectInfoBlob, Worker
+from .security import RateLimiter
+
+
+@dataclass
+class Context:
+    settings: Settings
+    db: Database
+    clock: Callable[[], datetime] = utcnow
+    admin_limiter: RateLimiter = field(default_factory=RateLimiter)
+    _object_info_cache: tuple[tuple, dict] | None = None
+
+    def now(self) -> datetime:
+        return self.clock()
+
+    def merged_object_info(self) -> dict[str, Any]:
+        """所有 online Worker 的 object_info 合併（§7.4）：最近註冊的一份為底，再補上其他台才有的節點。"""
+        with self.db.read() as s:
+            rows = s.execute(
+                select(Worker.object_info_hash)
+                .where(Worker.status == "online", Worker.object_info_hash != "")
+                .order_by(Worker.registered_at.desc())
+            ).all()
+            hashes = tuple(dict.fromkeys(h for (h,) in rows))
+            if self._object_info_cache and self._object_info_cache[0] == hashes:
+                return self._object_info_cache[1]
+            merged: dict[str, Any] = {}
+            for h in hashes:
+                blob = s.get(ObjectInfoBlob, h)
+                if blob is None:
+                    continue
+                for k, v in json.loads(gzip.decompress(blob.content)).items():
+                    merged.setdefault(k, v)
+        self._object_info_cache = (hashes, merged)
+        return merged
+
+
+def get_ctx(request: Request) -> Context:
+    return request.app.state.ctx
+
+
+def iso(dt: datetime | None) -> str | None:
+    return dt.isoformat(timespec="microseconds") + "Z" if dt else None
+
+
+def parse_iso(value: str) -> datetime:
+    v = value.strip()
+    if v.endswith("Z"):
+        v = v[:-1]
+    dt = datetime.fromisoformat(v)
+    return dt if dt.tzinfo is None else dt.astimezone(timezone.utc).replace(tzinfo=None)

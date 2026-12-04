@@ -1,0 +1,251 @@
+"""Nuke 用的 API（docs/DESIGN.md §7.4，`/api/v1`，不需驗證，N10）。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from . import scheduling as sch
+from .context import Context, get_ctx, iso, parse_iso
+from .models import Job, Pool, Task, TaskAttempt, Worker, WorkerPool
+from .serialize import attempt_dict, job_dict, task_dict, worker_dict
+
+router = APIRouter(prefix="/api/v1", tags=["nuke"])
+
+
+class TaskIn(BaseModel):
+    prompt_id: str = Field(min_length=1, max_length=100)
+    prompt: dict[str, Any]
+    extra_data: dict[str, Any] = Field(default_factory=dict)
+    frame_first: int | None = None
+    frame_last: int | None = None
+
+
+class JobIn(BaseModel):
+    nfy_job_id: str = Field(min_length=1, max_length=200)
+    name: str = ""
+    submitted_by: str = ""
+    submitter_host: str = ""
+    priority: int = Field(50, ge=0, le=100)
+    pool_ids: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    tasks: list[TaskIn] = Field(min_length=1)
+
+
+def _job_with_tasks(s, job: Job) -> dict:
+    tasks = s.scalars(select(Task).where(Task.job_id == job.id).order_by(Task.index)).all()
+    workers = _workers_by_id(s, {t.lease_worker_id for t in tasks if t.lease_worker_id})
+    return job_dict(job, [task_dict(t, workers.get(t.lease_worker_id)) for t in tasks])
+
+
+def _workers_by_id(s, ids: set) -> dict[str, Worker]:
+    if not ids:
+        return {}
+    return {w.id: w for w in s.scalars(select(Worker).where(Worker.id.in_(ids)))}
+
+
+@router.get("/object_info")
+def object_info(ctx: Context = Depends(get_ctx)):
+    return ctx.merged_object_info()
+
+
+@router.post("/jobs", status_code=201)
+def create_job(body: JobIn, response: Response, ctx: Context = Depends(get_ctx)):
+    now = ctx.now()
+    with ctx.db.write() as s:
+        existing = s.scalars(select(Job).where(Job.nfy_job_id == body.nfy_job_id)).first()
+        if existing is not None:
+            response.status_code = 200
+            return {**_job_with_tasks(s, existing), "warnings": []}
+        prompt_ids = [t.prompt_id for t in body.tasks]
+        if len(set(prompt_ids)) != len(prompt_ids):
+            raise HTTPException(422, "同一個 job 裡的 prompt_id 重複")
+        dup = s.scalars(select(Task.prompt_id).where(Task.prompt_id.in_(prompt_ids))).first()
+        if dup:
+            raise HTTPException(409, f"prompt_id 已被其他 job 使用：{dup}")
+        known_pools = set(s.scalars(select(Pool.id)))
+        unknown = [p for p in body.pool_ids if p not in known_pools]
+        if unknown:
+            raise HTTPException(422, f"沒有這些 pool：{unknown}")
+
+        firsts = [t.frame_first for t in body.tasks if t.frame_first is not None]
+        lasts = [t.frame_last for t in body.tasks if t.frame_last is not None]
+        job = Job(
+            nfy_job_id=body.nfy_job_id,
+            name=body.name,
+            submitted_by=body.submitted_by,
+            submitter_host=body.submitter_host,
+            priority=body.priority,
+            pool_ids=list(body.pool_ids),
+            frame_first=min(firsts) if firsts else None,
+            frame_last=max(lasts) if lasts else None,
+            meta=body.metadata,
+            created_at=now,
+            updated_at=now,
+        )
+        s.add(job)
+        s.flush()
+        all_nodes: set[str] = set()
+        for i, t in enumerate(body.tasks):
+            nodes = sch.required_nodes(t.prompt)
+            all_nodes.update(nodes)
+            s.add(
+                Task(
+                    job_id=job.id,
+                    index=i,
+                    prompt_id=t.prompt_id,
+                    prompt=t.prompt,
+                    extra_data=t.extra_data,
+                    required_nodes=nodes,
+                    frame_first=t.frame_first,
+                    frame_last=t.frame_last,
+                    priority=body.priority,
+                    pool_ids=list(body.pool_ids),
+                    queued_at=now,
+                    max_attempts=ctx.settings.max_attempts,
+                    updated_at=now,
+                )
+            )
+        s.flush()
+        sch.refresh_job(s, job.id, now)
+        warnings = []
+        if sch.compatible_worker_count(s, sorted(all_nodes), body.pool_ids, ctx.settings) == 0:
+            warnings.append({"code": "no_compatible_worker", "message": "目前沒有算圖機具備這個 workflow 需要的節點；job 會先排隊"})
+        return {**_job_with_tasks(s, job), "warnings": warnings}
+
+
+@router.get("/jobs")
+def list_jobs(
+    submitted_by: str | None = None,
+    status: str | None = None,
+    updated_since: str | None = None,
+    limit: int = Query(200, ge=1, le=1000),
+    with_tasks: bool = False,
+    ctx: Context = Depends(get_ctx),
+):
+    """`server_time` 給下一次輪詢當 `updated_since`（N13）。"""
+    server_time = ctx.now()
+    with ctx.db.read() as s:
+        q = select(Job)
+        if submitted_by:
+            q = q.where(Job.submitted_by == submitted_by)
+        if status:
+            q = q.where(Job.status.in_(status.split(",")))
+        if updated_since:
+            try:
+                q = q.where(Job.updated_at >= parse_iso(updated_since))
+            except ValueError:
+                raise HTTPException(422, "updated_since 格式錯誤")
+        jobs = s.scalars(q.order_by(Job.created_at.desc()).limit(limit)).all()
+        items = [_job_with_tasks(s, j) if with_tasks else job_dict(j) for j in jobs]
+    return {"jobs": items, "server_time": iso(server_time)}
+
+
+def _get_job(s, job_id: str) -> Job:
+    job = s.get(Job, job_id)
+    if job is None:
+        raise HTTPException(404, "沒有這個 job")
+    return job
+
+
+def _get_task(s, task_id: str) -> Task:
+    task = s.get(Task, task_id)
+    if task is None:
+        raise HTTPException(404, "沒有這個 task")
+    return task
+
+
+@router.get("/jobs/{job_id}")
+def get_job(job_id: str, ctx: Context = Depends(get_ctx)):
+    with ctx.db.read() as s:
+        return _job_with_tasks(s, _get_job(s, job_id))
+
+
+def _job_action(job_id: str, ctx: Context, fn) -> dict:
+    now = ctx.now()
+    with ctx.db.write() as s:
+        job = _get_job(s, job_id)
+        for t in s.scalars(select(Task).where(Task.job_id == job.id)).all():
+            fn(s, t, now)
+        sch.refresh_job(s, job.id, now)
+        return _job_with_tasks(s, job)
+
+
+@router.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str, ctx: Context = Depends(get_ctx)):
+    return _job_action(job_id, ctx, sch.request_cancel)
+
+
+@router.post("/jobs/{job_id}/retry")
+def retry_job(job_id: str, ctx: Context = Depends(get_ctx)):
+    return _job_action(job_id, ctx, lambda s, t, now: sch.retry(s, t, ctx.settings, now))
+
+
+@router.post("/jobs/{job_id}/suspend")
+def suspend_job(job_id: str, ctx: Context = Depends(get_ctx)):
+    return _job_action(job_id, ctx, sch.suspend)
+
+
+@router.post("/jobs/{job_id}/resume")
+def resume_job(job_id: str, ctx: Context = Depends(get_ctx)):
+    return _job_action(job_id, ctx, sch.resume)
+
+
+@router.get("/tasks/{task_id}")
+def get_task(task_id: str, ctx: Context = Depends(get_ctx)):
+    with ctx.db.read() as s:
+        t = _get_task(s, task_id)
+        worker = s.get(Worker, t.lease_worker_id) if t.lease_worker_id else None
+        attempts = s.scalars(
+            select(TaskAttempt).where(TaskAttempt.task_id == t.id).order_by(TaskAttempt.started_at)
+        ).all()
+        return {**task_dict(t, worker, full=True), "attempts": [attempt_dict(a) for a in attempts]}
+
+
+@router.post("/tasks/{task_id}/cancel")
+def cancel_task(task_id: str, ctx: Context = Depends(get_ctx)):
+    now = ctx.now()
+    with ctx.db.write() as s:
+        t = _get_task(s, task_id)
+        sch.request_cancel(s, t, now)
+        return task_dict(t)
+
+
+@router.post("/tasks/{task_id}/retry")
+def retry_task(task_id: str, ctx: Context = Depends(get_ctx)):
+    now = ctx.now()
+    with ctx.db.write() as s:
+        t = _get_task(s, task_id)
+        if not sch.retry(s, t, ctx.settings, now):
+            raise HTTPException(409, "只有失敗或已取消的 task 可以重試")
+        return task_dict(t)
+
+
+@router.get("/workers")
+def list_workers(ctx: Context = Depends(get_ctx)):
+    with ctx.db.read() as s:
+        pools = {p.id: p.name for p in s.scalars(select(Pool))}
+        memberships: dict[str, list] = {}
+        for wp in s.scalars(select(WorkerPool).order_by(WorkerPool.position)):
+            memberships.setdefault(wp.worker_id, []).append({"id": wp.pool_id, "name": pools.get(wp.pool_id, "")})
+        workers = s.scalars(select(Worker).order_by(Worker.name)).all()
+        held = {
+            t.lease_worker_id: t
+            for t in s.scalars(select(Task).where(Task.status.in_(("assigned", "running"))))
+        }
+        out = []
+        for w in workers:
+            d = worker_dict(w, memberships.get(w.id))
+            t = held.get(w.id)
+            d["task"] = {"id": t.id, "job_id": t.job_id, "progress": t.progress, "status": t.status} if t else None
+            out.append(d)
+        return {"workers": out}
+
+
+@router.get("/pools")
+def list_pools(ctx: Context = Depends(get_ctx)):
+    with ctx.db.read() as s:
+        return {"pools": [{"id": p.id, "name": p.name, "description": p.description} for p in s.scalars(select(Pool).order_by(Pool.name))]}
