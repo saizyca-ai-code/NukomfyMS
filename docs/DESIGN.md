@@ -2,7 +2,7 @@
 
 | 項目 | 內容 |
 |---|---|
-| 版本 | v0.1（草案） |
+| 版本 | v0.2（M1 規格草案） |
 | 日期 | 2026-12-04 |
 | 狀態 | 方向已定，細節待討論 |
 
@@ -38,6 +38,10 @@ NukomfyMS 保留 Nukomfy 的使用方式（Library、gizmo、共用資料夾、R
 | N8 | 路徑轉換（Q2） | 算圖機**全部是 Windows**，第一版**不做跨作業系統的路徑轉換**。Nuke 送出 Farm 時以「目標系統 = Windows」套用上游既有的 Path Substitutions（Nuke 在 Linux／macOS 時才有作用）；Worker 註冊時回報作業系統，Dispatcher 只派給 Windows Worker。日後若加入其他系統，再改成「Nuke 為每種系統各產生一份 prompt、Dispatcher 依 Worker 系統挑選」 |
 | N9 | 第一版排程範圍（Q7） | 基本：節點相容檢查、同一 task 在同一台失敗 2 次就排除該台、Worker 模式（active／draining／disabled）、作業系統相符。另外做**優先權**（0–100，預設 50）與 **Pool**（Worker 可屬於多個 pool，Job 可指定 pool）。Tags、模型親和性延後（親和性在 M3 分段之後再評估）。誰能設定優先權、Job 怎麼指定 pool，細化 API 時決定 |
 | N10 | 身分驗證（Q4） | 目標是讓合成師馬上能用、環境是內網，第一版**合成師不登入**：照上游自動帶系統帳號（`core/identity.py`），只用於顯示與篩選「我的 job」，不做權限控管（跟上游一樣，誰都能取消）。**Worker** 用一組共用的 worker token（寫在 `worker.yaml`），防止裝錯或測試用的 Worker 連上正式 Dispatcher 領走 task。**管理操作**（排空、停用、重啟 ComfyUI、調整優先權）由 Dispatcher 統一一組管理密碼，取代上游每台各一組（與 Q5 相關）。日後要個人身分再加 users 表，送出流程不變 |
+| N11 | 優先權（Q12） | **合成師送出時可以自己設定**（0–100，預設 50），由合成師之間自行協調；管理者事後也能改。送出者名稱照上游 `core/identity.py` 取 Windows 登入帳號（`os.getlogin()`），公司電腦以 AD 管理，取得的就是 AD 帳號，job 可依此辨識是誰送的 |
+| N12 | Pool（Q13） | **優先服務**：Worker 先做自己 pool 的工作（多個 pool 依順序），閒著時也做沒指定 pool 的工作；不做專屬保留 |
+| N13 | Nuke 的即時狀態（Q14） | **輪詢**：Farm 佇列頁每 2～3 秒用 `GET /jobs?updated_since=` 取得有變動的 job，只用 Nuke 內建套件 |
+| N14 | 每台的 slot（Q15） | **一個 Worker 程序管一個 ComfyUI**；多張顯卡的機器開多個 Worker（不同名稱與 port） |
 
 ---
 
@@ -137,13 +141,131 @@ ComfyUI + comfyui_suite（fork）── NukomfyRead／NukomfyWrite 讀寫共用�
 - **資料模型**：Job 1:n Task。Task 狀態參考 ComfyFarm：`queued → assigned → running → completed`，另有 `failed`、`canceled`、`suspended`；沒有上傳階段。
 - **排程**（參考 ComfyFarm 的 lease 設計）：Worker 有空 slot 時 `lease`，Dispatcher 在交易中挑第一個符合條件的 task（節點相容、未被排除、Worker 為 active），lease 60 秒，心跳延長，過期收回重排。排序：pool 順序 → 優先權 → 排隊先後（範圍見 N9）。
 - **錯誤分類與重試**（參考 ComfyFarm）：`oom` 釋放記憶體後換台重試、`missing_node`／`missing_model` 標記不相容換台、`timeout` 中斷後重試一次、`worker_lost`／`comfy_crash` 重排、同一 task 在同一台失敗 2 次就排除該台、`preempted`（管理者強制中斷）重排且不算次數。
-- **API 草稿**：
-  - Nuke：建立 Job、列出／查詢 Job 與 Task、取消、重試、暫停／恢復、取得 `object_info`、即時事件（WebSocket 或 long-poll）。
-  - Worker：`register`、`heartbeat`、`inventory`、`lease`、task 進度、完成、失敗。
-  - 管理：列出 Worker、設定模式（active／draining／disabled）、管理 ComfyUI（start／stop／restart／free）、調整優先權。
+- **API**：見 7.4（Nuke）、7.5（管理）、8.2（Worker）。
 - 技術堆疊與資料庫見 N7；身分驗證見 N10。
 
 > 參考：ComfyFarm 設計文件的 §8（Job 生命週期、錯誤分類）、§9（排程、lease）、§10（Worker Agent）。路徑由交接說明提供，不寫進這個公開 repo。
+
+### 7.1 資料表（SQLite）
+
+id 一律是 uuid 字串，時間是 UTC ISO 8601 字串，`json` 欄位存 JSON 文字。
+
+**jobs**
+| 欄位 | 說明 |
+|---|---|
+| `id` | Dispatcher 產生 |
+| `nfy_job_id` | Nuke 端的 job id（上游 `extra_data.nfy_job_id`），**unique**，同時當作防重複送出的 key：網路重試送同一個 id 直接回傳既有的 job |
+| `name` | 顯示用（例如 `<nk 檔>/<gizmo 名稱>`） |
+| `submitted_by`、`submitter_host` | Nuke 自動帶的系統帳號與主機名稱（N10） |
+| `status` | 由 task 彙整，見 7.3 |
+| `priority` | 0–100，預設 50；合成師送出時可設定（N11） |
+| `pool_ids` | json，空陣列 = 不限 |
+| `frame_first`、`frame_last` | 整個 job 的範圍，顯示用 |
+| `metadata` | json：nk 檔、node、workflow id／名稱、輸出路徑等，給佇列頁面顯示，Dispatcher 不解讀 |
+| `created_at`、`started_at`、`finished_at`、`updated_at` | `updated_at` 供 Nuke 增量查詢 |
+
+**tasks**（一段影格一個；不分段的 job 只有一個）
+| 欄位 | 說明 |
+|---|---|
+| `id`、`job_id`、`index` | `index` 從 0 起 |
+| `prompt_id` | Nuke 產生，**unique**。重試沿用同一個（Suite 歷史、Nuke 的 Render Manager 都以它對應） |
+| `prompt`、`extra_data` | json，原封不動轉給 ComfyUI（N6） |
+| `required_nodes` | json，送出時從 `prompt` 的 `class_type` 取出，排程比對用 |
+| `frame_first`、`frame_last` | 這一段的範圍 |
+| `status` | 見 7.3 |
+| `priority`、`pool_ids`、`queued_at` | 從 job 複製，排程查詢不用 join |
+| `attempt_count`、`max_attempts` | 預設最多 3 次 |
+| `excluded_worker_ids` | json |
+| `lease_worker_id`、`lease_expires_at` | 目前持有者 |
+| `cancel_requested_at` | 執行中取消時標記 |
+| `progress`、`current_node` | 0–1，心跳更新 |
+| `error` | json：`{code, message, detail}` |
+| `started_at`、`finished_at`、`updated_at` | |
+
+**task_attempts**：`id`、`task_id`、`worker_id`、`status`、`error_code`、`error_message`、`error_detail`、`started_at`、`finished_at`。
+
+**workers**
+| 欄位 | 說明 |
+|---|---|
+| `id`、`name` | `name` unique，取自 `worker.yaml`，預設 hostname（N10：token 是共用的，以名稱識別） |
+| `status` | `online`／`offline`，由心跳決定 |
+| `mode` | `active`／`draining`／`disabled`，管理者設定 |
+| `os`、`agent_version`、`comfyui_version` | |
+| `comfyui_mode` | `managed`／`attach` |
+| `comfyui_state` | `starting`、`running`、`stopping`、`stopped`、`unreachable` |
+| `comfyui_desired` | `running`／`stopped`，管理者設定 |
+| `comfyui_url` | 合成師的 Nuke 連得到的 ComfyUI 網址（`worker.yaml` 的 `public_url`），Render Manager 從 task 連到機器視圖用 |
+| `gpus` | json：`[{index, name, vram_total_mb, vram_free_mb, util}]` |
+| `node_types` | json：節點類別清單 |
+| `object_info_hash` | 指向 `object_info_blobs` |
+| `pending_commands` | json，下一次心跳送出 |
+| `last_heartbeat_at`、`registered_at` | |
+
+**object_info_blobs**：`hash`、`content`（gzip 後的 `/object_info`，幾 MB）。各台內容相同時只存一份。
+
+**pools**：`id`、`name`（unique）、`description`。**worker_pools**：`worker_id`、`pool_id`、`position`（小的優先）。
+
+**settings**：key／value，放可以從管理介面改的設定。管理密碼與 worker token 放在 Dispatcher 設定檔（只存 hash），不放資料庫。
+
+### 7.2 排程
+
+- **Lease**：在 `BEGIN IMMEDIATE` 交易中，依「pool 順序 → 優先權（大的先）→ `queued_at`」掃 `queued` 的 task，第一個符合條件的指派給這台：
+  - Worker `mode = active`、`comfyui_state = running`、`comfyui_desired = running`
+  - `required_nodes` ⊆ Worker 的 `node_types`
+  - Worker 不在 `excluded_worker_ids`
+  - Pool：task 的 `pool_ids` 為空，或 Worker 至少屬於其中一個
+  - 作業系統是 Windows（N8）
+- **Pool 順序**（同 ComfyFarm）：Worker 先接排在它第一個 pool 的工作，再第二個，**沒指定 pool 的工作最後**。所以 pool 是「優先服務」，不是「專屬保留」（N12）。
+- Lease 60 秒，每次心跳延長；背景程序每 10 秒收回過期的 lease，task 以 `worker_lost` 重新排隊。超過 30 秒沒有心跳的 Worker 標成 `offline`。
+- 同一 task 在同一台失敗 2 次，該台加入 `excluded_worker_ids`；所有可用的 Worker 都被排除時 task 直接失敗。
+- 送出時如果目前沒有任何相容的 Worker，job 仍照常排隊，建立 job 的回應附上警告。
+
+### 7.3 狀態
+
+**Task**：`queued → assigned → running → completed`，另有 `failed`、`canceled`、`suspended`。
+
+| 轉換 | 時機 |
+|---|---|
+| `queued → assigned` | Worker lease 到 |
+| `assigned → running` | Worker 回報 ComfyUI 已接受（`POST /prompt` 成功） |
+| `assigned/running → queued` | 可重試的錯誤、lease 過期 |
+| `running → completed／failed` | Worker 回報完成／不可重試的錯誤或次數用完 |
+| `queued/suspended → canceled` | 取消，直接生效 |
+| `assigned/running → canceled` | 取消時先標 `cancel_requested_at`，下一次心跳回應帶 `cancel`，Worker 中斷 ComfyUI 後回報 |
+| `queued ↔ suspended` | 暫停／恢復 |
+
+**Job**（由 task 彙整，依序判斷）：有 `running`／`assigned` → `running`；全部 `completed` → `completed`；還有 `queued` → `queued`；全部是 `suspended` → `suspended`；有 `failed` → `failed`；其餘 → `canceled`。只有部分 task 失敗時，job 是 `failed`，但其他段的結果仍然有效，可以只重試失敗的段。
+
+**錯誤分類**：照 §7 開頭的清單。M1 先做 `worker_lost`、`comfy_crash`、`internal`（一般錯誤，依次數重試）；其餘分類在 M4。
+
+### 7.4 Nuke 用的 API（`/api/v1`，不需驗證）
+
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| GET | `/object_info` | 給 `ui_to_api` 與缺節點檢查用：所有 online Worker 的 `object_info` 合併（取最近註冊的一份為底，再補上其他台才有的節點） |
+| POST | `/jobs` | 建立 job：`{nfy_job_id, name, submitted_by, submitter_host, priority, pool_ids, metadata, tasks: [{prompt_id, prompt, extra_data, frame_first, frame_last}]}`。新建回 201，`nfy_job_id` 已存在回 200 與既有的 job；附 `warnings`（例如沒有相容的 Worker） |
+| GET | `/jobs` | 列表，篩選 `submitted_by`、`status`；`updated_since` 只回傳之後有變動的（Nuke 輪詢用） |
+| GET | `/jobs/{id}` | 含所有 task（不含 `prompt` 本體，太大；要看用 `/tasks/{id}`） |
+| POST | `/jobs/{id}/cancel`、`/retry`、`/suspend`、`/resume` | `retry` 只重排 `failed`／`canceled` 的 task |
+| GET | `/tasks/{id}` | 含 `prompt`、attempts、目前在哪台（含 `comfyui_url`） |
+| POST | `/tasks/{id}/cancel`、`/retry` | 單段操作 |
+| GET | `/workers` | Worker 清單與狀態（機器面板用） |
+| GET | `/pools` | pool 清單（送出面板選 pool 用） |
+
+即時狀態：Nuke 每 2～3 秒用 `updated_since` 輪詢（N13）。
+
+### 7.5 管理 API（`/api/v1/admin`，帶管理密碼）
+
+Header `X-NMS-Admin-Password`。錯誤次數過多時依 IP 暫時封鎖（同上游 Suite 的做法）。
+
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| POST | `/workers/{id}/mode` | `{mode: active｜draining｜disabled}` |
+| POST | `/workers/{id}/comfyui` | `{action: start｜stop｜restart｜free, force}`；`start`／`stop`／`restart` 只限 managed，attach 回 409 |
+| DELETE | `/workers/{id}` | 移除已離線的 Worker |
+| PUT | `/workers/{id}/pools` | `{pool_ids: [...]}`，順序即優先順序 |
+| POST／PATCH／DELETE | `/pools[/{id}]` | 管理 pool |
+| POST | `/jobs/{id}/priority` | `{priority}`，同步到排隊中的 task |
 
 ---
 
@@ -160,6 +282,46 @@ ComfyUI + comfyui_suite（fork）── NukomfyRead／NukomfyWrite 讀寫共用�
 - 用 ComfyUI 的 `python_embeded` 執行，只依賴 aiohttp、pyyaml。連 Dispatcher 與 ComfyUI 一律不走系統 proxy。
 - 設定檔 `worker.yaml`：Dispatcher URL、Worker token、ComfyUI 模式與啟動指令。
 - 算圖機仍要裝 `comfyui_suite`（提供 `NukomfyRead`／`NukomfyWrite`、進度轉送、任務歷史）。
+- 一個 Worker 程序管一個 ComfyUI（一個 slot）；目前算圖機都是單張顯卡（N14）。
+
+### 8.1 設定檔（`worker.yaml`）
+
+```yaml
+dispatcher_url: http://dispatcher.example.local:8700
+worker_token: xxxxxxxx          # 也可用環境變數 NMS_WORKER_TOKEN
+name: render-01                 # 省略時用 hostname
+comfyui:
+  mode: managed                 # managed：Worker 啟動與重啟；attach：連已在執行的 ComfyUI
+  url: http://127.0.0.1:8188    # Worker 自己連的位址
+  public_url: http://render-01.example.local:8188   # 合成師的 Nuke 連得到的位址
+  command: ["python_embeded/python.exe", "-s", "ComfyUI/main.py", "--listen", "--port", "8188", "--disable-assets"]
+  cwd: C:/ComfyUI_windows_portable
+```
+
+### 8.2 Worker API（`/worker/v1`，`Authorization: Bearer <worker token>`）
+
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| POST | `/register` | `{name, os, agent_version, comfyui_version, comfyui_mode, comfyui_url, gpus, node_types, object_info_hash}` → `{worker_id, object_info_needed}`。同名 Worker 之前持有的 task 以 `worker_lost` 重新排隊（Worker 重啟） |
+| PUT | `/object_info/{hash}` | `object_info_needed` 為 true 時上傳（gzip） |
+| POST | `/inventory` | 只更新 `node_types`／`object_info_hash`（ComfyUI 重啟或收到 `refresh_inventory` 後），執行中的 task 不受影響 |
+| POST | `/heartbeat` | `{comfyui_state, gpus, task: {task_id, attempt_id, progress, current_node} 或 null}` → `{comfyui_desired, mode, commands: [...]}`。延長持有中 task 的 lease |
+| POST | `/lease` | 沒有可做的 task 回 204；有則回 `{task_id, attempt_id, prompt_id, prompt, extra_data}` |
+| POST | `/tasks/{id}/started` | ComfyUI 已接受 prompt → task 變 `running` |
+| POST | `/tasks/{id}/complete` | |
+| POST | `/tasks/{id}/fail` | `{error_code, message, detail}` |
+
+- 心跳回應的 `commands`：`cancel`（帶 task_id）、`restart_comfyui`、`stop_comfyui`、`free_memory`、`refresh_inventory`。
+- Worker 回報的 task 如果已經不是它持有的（lease 過期後被收回、已取消），Dispatcher 回 409，Worker 要中斷 ComfyUI 上的這個 prompt：避免同一段被兩台同時算、寫同一批輸出檔。
+
+### 8.3 執行一個 Task
+
+1. `lease` 拿到 task。
+2. 連 ComfyUI WebSocket（`clientId` = attempt_id），`POST /prompt {prompt, prompt_id, extra_data, client_id}`。ComfyUI 回驗證錯誤 → `fail`（M4 再細分 `missing_node`／`missing_model`）。成功 → `started`。
+3. 聽 `executing`／`progress` 換算進度（算法同 ComfyFarm：已完成節點數加目前節點的進度，除以需執行的節點數），跟心跳一起送。
+4. `execution_success` → `complete`；`execution_error` → `fail`；`execution_interrupted` 而且是因為取消 → 回報取消。
+5. 輸出由 `NukomfyWrite` 直接寫到共享磁碟（N5），Worker 不處理檔案。
+6. 沒拿到 task 就等 2 秒再 `lease`。
 
 ---
 
@@ -190,6 +352,10 @@ ComfyUI + comfyui_suite（fork）── NukomfyRead／NukomfyWrite 讀寫共用�
 | Q9 | Dispatcher 部署位置 | 內部伺服器或其他 |
 | Q10 | 重複送出檢查、輸出覆寫檢查 | 上游依「目標機器的佇列」檢查，Farm 模式要改成查 Dispatcher |
 | Q11 | 共享磁碟的清理 | 輸入快取與輸出會持續累積，上游不會自動清。由誰清、保留多久（不擋 M1） |
+| Q12 | ~~優先權由誰設定~~ | 已決定，見 N11 |
+| Q13 | ~~Pool 的意思~~ | 已決定，見 N12 |
+| Q14 | ~~Nuke 怎麼拿即時狀態~~ | 已決定，見 N13 |
+| Q15 | ~~一台算圖機幾個 slot~~ | 已決定，見 N14 |
 
 ---
 
