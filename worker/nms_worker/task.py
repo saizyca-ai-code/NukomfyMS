@@ -90,7 +90,26 @@ def classify_rejection(body: Any) -> tuple[str, str]:
                 missing_models.append(value)
     if missing_models:
         return "missing_model", "這台算圖機沒有模型：{}".format("、".join(sorted(set(missing_models))))
-    return "invalid_input", "ComfyUI 拒絕執行這個 prompt：{}".format(emsg or etype or "驗證失敗")
+    summary = summarize_node_errors(body.get("node_errors"))
+    return "invalid_input", "ComfyUI 拒絕執行這個 prompt：{}".format(summary or emsg or etype or "驗證失敗")
+
+
+def summarize_node_errors(node_errors: Any, limit: int = 3, width: int = 200) -> str:
+    """`node_errors` 整理成一行：「節點 20 ImageScale：upscale_method: 512 not in [...]」。"""
+    if not isinstance(node_errors, dict):
+        return ""
+    items = []
+    for node_id, node in node_errors.items():
+        node = node or {}
+        for e in node.get("errors") or []:
+            text = str(e.get("details") or e.get("message") or e.get("type") or "")
+            if len(text) > width:
+                text = text[:width] + "…"
+            items.append("節點 {} {}：{}".format(node_id, node.get("class_type") or "", text))
+    if not items:
+        return ""
+    more = "；另外 {} 項".format(len(items) - limit) if len(items) > limit else ""
+    return "；".join(items[:limit]) + more
 
 
 def is_oom(data: dict[str, Any]) -> bool:

@@ -48,10 +48,32 @@ class Context:
                     complete = False
                     continue
                 for k, v in json.loads(gzip.decompress(blob.content)).items():
-                    merged.setdefault(k, v)
+                    if k not in merged:
+                        merged[k] = ordered_inputs(v)
         if complete:
             self._object_info_cache = (hashes, merged)
         return merged
+
+
+def ordered_inputs(info: Any) -> Any:
+    """把節點的 `input` 各區段照 `input_order` 重排。
+
+    上游 Nuke 的 workflow 轉換照 `input.required`／`optional` 的排列順序對應 widget 值；
+    舊版 Worker 上傳時把 key 排成字母順序，值會放錯欄位。`input_order` 沒列到的放最後。
+    """
+    if not isinstance(info, dict):
+        return info
+    inputs, order = info.get("input"), info.get("input_order")
+    if not isinstance(inputs, dict) or not isinstance(order, dict):
+        return info
+    fixed = dict(inputs)
+    for section, names in order.items():
+        spec = inputs.get(section)
+        if not isinstance(spec, dict) or not isinstance(names, list):
+            continue
+        rank = {n: i for i, n in enumerate(names)}
+        fixed[section] = dict(sorted(spec.items(), key=lambda kv: rank.get(kv[0], len(rank))))
+    return {**info, "input": fixed}
 
 
 def get_ctx(request: Request) -> Context:

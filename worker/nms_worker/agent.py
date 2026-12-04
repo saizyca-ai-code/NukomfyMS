@@ -219,7 +219,8 @@ class Agent:
 
     async def _collect_inventory(self) -> None:
         info = await self.comfy.object_info()
-        raw = json.dumps(info, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        # 不排序：上游的 workflow 轉換照輸入的排列順序對應 widget 值，排序會把值放錯欄位
+        raw = json.dumps(info, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         self.node_types = sorted(info.keys())
         self.object_info_hash = hashlib.sha256(raw).hexdigest()
         self._object_info_gz = gzip.compress(raw)

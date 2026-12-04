@@ -35,6 +35,8 @@ def test_submit_runs_and_completes(farm):
 
     oi = d.get("/api/v1/object_info")
     assert "Sleep" in oi
+    # Worker 上傳時不能把輸入排成字母順序（workflow 轉換照這個順序對應 widget 值）
+    assert list(oi["KSampler"]["input"]["required"]) == ["seed", "cfg", "model"]
 
 
 def test_failure_retries_then_fails(farm):

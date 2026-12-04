@@ -268,7 +268,7 @@ id 一律是 uuid 字串，時間是 UTC ISO 8601 字串，`json` 欄位存 JSON
 
 | 方法 | 路徑 | 說明 |
 |---|---|---|
-| GET | `/object_info` | 給 `ui_to_api` 與缺節點檢查用：所有 online Worker 的 `object_info` 合併（取最近註冊的一份為底，再補上其他台才有的節點） |
+| GET | `/object_info` | 給 `ui_to_api` 與缺節點檢查用：所有 online Worker 的 `object_info` 合併（取最近註冊的一份為底，再補上其他台才有的節點）。每個節點的 `input` 各區段照 `input_order` 排序回傳：上游 `ui_to_api` 照這個排列順序對應 widget 值，順序錯了值會放錯欄位 |
 | POST | `/jobs` | 建立 job：`{nfy_job_id, name, submitted_by, submitter_host, priority, pool_ids, metadata, tasks: [{prompt_id, prompt, extra_data, frame_first, frame_last}]}`。新建回 201，`nfy_job_id` 已存在回 200 與既有的 job；附 `warnings`（例如沒有相容的 Worker） |
 | GET | `/jobs` | 列表，篩選 `submitted_by`、`status`；`updated_since` 只回傳之後有變動的（Nuke 輪詢用） |
 | GET | `/jobs/{id}` | 含所有 task（不含 `prompt` 本體，太大；要看用 `/tasks/{id}`） |
@@ -339,7 +339,7 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 | 方法 | 路徑 | 說明 |
 |---|---|---|
 | POST | `/register` | `{name, os, agent_version, comfyui_version, comfyui_mode, comfyui_url, gpus, node_types, object_info_hash}` → `{worker_id, object_info_needed}`。同名 Worker 之前持有的 task 以 `worker_lost` 重新排隊（Worker 重啟） |
-| PUT | `/object_info/{hash}` | `object_info_needed` 為 true 時上傳（gzip） |
+| PUT | `/object_info/{hash}` | `object_info_needed` 為 true 時上傳（gzip）。Worker 保留 ComfyUI 回傳的 key 順序，不排序 |
 | POST | `/inventory` | 只更新 `node_types`／`object_info_hash`（ComfyUI 重啟或收到 `refresh_inventory` 後），執行中的 task 不受影響 |
 | POST | `/heartbeat` | `{comfyui_state, gpus, launch_version, launch_error, task: {task_id, attempt_id, progress, current_node} 或 null}` → `{comfyui_desired, mode, launch_version, commands: [...]}`。延長持有中 task 的 lease |
 | GET | `/launch_config` | 這台合併後的啟動參數（8.4），附 `version` |
@@ -511,3 +511,4 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 
 - **M4（2026-12-04，待驗收）**：算圖機管理與錯誤細分（§9.4.1）。驗證：Dispatcher 39 個自動測試（新增記憶體不足換台、缺模型／節點不算次數且全部排除後失敗、最後在哪台算）；Worker 12 個（新增錯誤分類 4 個、假 ComfyUI 的記憶體不足與缺模型整合測試、managed 模式的環境變數）；Nuke 端 26 個（新增管理密碼與管理 API）；Nuke 16 實跑：Render Nodes 列出兩台、排空／恢復（密碼只問一次）、Free memory、Pool 指派、啟動參數預覽、Suite 對 Farm 機器拒絕重啟（409）、已結束的 task 顯示在哪台算。
   - 驗收回饋（2026-12-04）：啟動參數改成命令列寫法（N26）；Machines 清單空著也能新增 workflow（N27）；Farm 與直送整合（N28）。Dispatcher 40 個自動測試（新增算圖機清單帶 job 名稱）；Nuke 端自動測試 37 個；Nuke 16 實跑 N28：沒有機器時送出面板只剩 Farm、Farm 算圖機清單與 Pool 篩選、有機器時 Farm／指定機器切換表格、Render Manager 分頁隱藏與加機器後再出現、Settings 說明；Nuke 16 實跑：Machines 清單空著時從 Farm 取到節點資訊、Farm 連不到時的訊息、共用預設與單台（不用共用預設、`!--` 拿掉單一項）存檔後的合併命令列、錯誤寫法的提示。
+  - 修正（2026-12-05）：送 Farm 時 widget 值放錯欄位、ComfyUI 驗證失敗（`Prompt outputs failed validation`）。原因是 Worker 上傳 `object_info` 時用 `sort_keys` 把輸入排成字母順序。Worker 改為保留原順序（hash 跟著變，會重新上傳一次）；Dispatcher 回傳時照 `input_order` 排序（舊版 Worker 也正確）；驗證失敗的訊息列出節點與錯誤值。以實際 workflow（SAM3＋LTX 2.5，59 個節點）和 Farm 的 `object_info` 轉換：修正前 21 個選單值不在選項內，修正後 0 個。

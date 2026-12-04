@@ -88,7 +88,9 @@ async def system_stats(_):
 
 
 async def object_info(_):
-    return web.json_response({n: {"input": {}, "output": []} for n in NODES})
+    info = {n: {"input": {}, "output": []} for n in NODES}
+    info["KSampler"]["input"] = {"required": {"seed": ["INT"], "cfg": ["FLOAT"], "model": ["MODEL"]}}
+    return web.json_response(info)
 
 
 async def post_prompt(request):

@@ -227,6 +227,23 @@ def test_object_info_merged(h):
     assert oi == {"A": {"v": 1}, "B": {"v": 2}, "C": {"v": 2}}
 
 
+def test_object_info_inputs_follow_input_order(h):
+    # 舊版 Worker 上傳時 key 已被排成字母順序；回傳時要照 input_order 排回來
+    info = {"ImageScale": {
+        "input": {"required": {"crop": [["disabled", "center"]], "height": ["INT"], "image": ["IMAGE"],
+                               "upscale_method": [["lanczos"]], "width": ["INT"]},
+                  "optional": {"a_extra": ["INT"]}},
+        "input_order": {"required": ["image", "upscale_method", "width", "height", "crop"]},
+        "output": ["IMAGE"]},
+        "NoOrder": {"input": {"required": {"b": ["INT"], "a": ["INT"]}}}}
+    h.worker("a", nodes=list(info), object_info=info).register()
+    for url in ("/api/v1/object_info", "/api/v1/object_info/ImageScale"):
+        req = h.client.get(url).json()["ImageScale"]["input"]
+        assert list(req["required"]) == ["image", "upscale_method", "width", "height", "crop"]
+        assert list(req["optional"]) == ["a_extra"]
+    assert list(h.client.get("/api/v1/object_info").json()["NoOrder"]["input"]["required"]) == ["b", "a"]
+
+
 def test_worker_auth(h):
     r = h.client.post("/worker/v1/register", json={"name": "x"}, headers={"Authorization": "Bearer nope"})
     assert r.status_code == 401
