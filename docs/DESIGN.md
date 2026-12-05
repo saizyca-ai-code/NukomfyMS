@@ -487,6 +487,7 @@ ComfyUI 的 port 與其他參數不寫在這裡，由 Dispatcher 下發（8.4）
 | Q13 | ~~Pool 的意思~~ | 已決定，見 N12 |
 | Q14 | ~~Nuke 怎麼拿即時狀態~~ | 已決定，見 N13 |
 | Q15 | ~~一台算圖機幾個 slot~~ | 已決定，見 N14 |
+| Q16 | 影片支援 | 上游只處理單張與序列圖檔：`NukomfyRead`／`NukomfyWrite` 用 OpenImageIO，只有靜態格式；Nuke 的 write template 擋影片格式；聲音（例如 LTX 2.5 產生的）不會帶回 Nuke。要支援到哪一步（輸出預覽 mp4、保留聲音、直接讀影片）之後再討論（2026-12-05 記下） |
 
 ---
 
