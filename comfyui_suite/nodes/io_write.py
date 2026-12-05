@@ -22,6 +22,7 @@ Returns the Comfy ui-dict::
 so the Nukomfy plugin can read server-confirmed frame counts via
 /api/history.
 """
+# Modified by NukomfyMS: 每次都重新寫檔，不用 ComfyUI 的快取（#1-F2）
 from __future__ import annotations
 
 import logging
@@ -357,6 +358,15 @@ class NukomfyWrite(IO.ComfyNode):
             outputs=[],
             is_output_node=True,
         )
+
+    @classmethod
+    def fingerprint_inputs(cls, **_kwargs):
+        """NukomfyMS：每次都重新寫檔。
+
+        ComfyUI 對輸入沒變的節點會用快取、不執行；輸出檔被刪掉後原樣重送
+        （或「Delete and re-render」）時就不會重寫。NaN 永遠不等於上次的值。
+        """
+        return float("nan")
 
     @classmethod
     def execute(

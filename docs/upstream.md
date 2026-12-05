@@ -33,3 +33,5 @@
 | `comfyui_suite/server/routes.py` | Worker 管的機器：ping 帶 `farm_worker`、可用狀態固定可用、設定可用狀態與重啟回 409 | M4 |
 | `comfyui_suite/web/modal.js` | 顯示 409 `farm_managed` 的說明 | M4 |
 | `comfyui_suite/web/sidebar_tab.js` | Farm 管理的機器停用重啟按鈕 | M4 |
+| `comfyui_suite/nodes/io_write.py` | `fingerprint_inputs`：每次都重新寫檔，不用 ComfyUI 的快取（#1-F2） | M2 |
+| `comfyui_suite/nodes/io_read.py` | `fingerprint_inputs`：依要讀的檔案的修改時間與大小決定要不要重讀（#1-F2） | M2 |

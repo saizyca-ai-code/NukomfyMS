@@ -15,7 +15,11 @@ When Read Mode is Input Range, First Frame / Last Frame are grayed
 out in the UI (still visible per Nuke). When Apply Color Transform is
 disabled, Input Transform is grayed out and ignored.
 """
+# Modified by NukomfyMS: 依輸入檔的修改時間與大小判斷要不要重讀，避免 ComfyUI 快取讀到舊檔（#1-F2）
 from __future__ import annotations
+
+import hashlib
+import os
 
 import OpenImageIO as oiio
 
@@ -180,6 +184,40 @@ class NukomfyRead(IO.ComfyNode):
             ],
             is_output_node=False,
         )
+
+    @classmethod
+    def fingerprint_inputs(
+        cls,
+        file_path: str = "",
+        read_mode: str = "Input Range",
+        first_frame: int = 1,
+        last_frame: int = 1,
+        missing_frames: str = "error",
+        **_kwargs,
+    ):
+        """NukomfyMS：要讀的檔案（路徑、修改時間、大小）沒變才讓 ComfyUI 用快取。
+
+        Nuke 重寫輸入快取時路徑常常不變，只看輸入值的話 ComfyUI 會拿上次讀到的舊畫面。
+        找不到檔案等錯誤回傳 NaN（永遠不等於上次），交給 execute 報出原本的錯誤。
+        """
+        try:
+            kind, normalized = _sequence.classify_path(file_path)
+            if read_mode == "Input Range":
+                positions = _discover_input_range(kind, normalized, missing_frames)
+            else:
+                positions = _discover_custom_range(
+                    kind, normalized, first_frame, last_frame, missing_frames
+                )
+            h = hashlib.sha256()
+            for pos in positions:
+                if pos is None:
+                    h.update(b"<gap>|")
+                    continue
+                st = os.stat(pos)
+                h.update("{}|{}|{};".format(pos, st.st_mtime_ns, st.st_size).encode("utf-8"))
+            return h.hexdigest()
+        except Exception:
+            return float("nan")
 
     @classmethod
     def execute(
