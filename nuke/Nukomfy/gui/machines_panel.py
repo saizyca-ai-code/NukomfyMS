@@ -2,6 +2,7 @@
 
 Designed to be embedded as a tab inside SettingsPanel.
 """
+# Modified by NukomfyMS: Farm 管理的機器不從這裡重啟，改在 Render Nodes（docs/DESIGN.md N24）；有 Farm 時說明算圖機在哪裡看（N28）
 
 import logging
 
@@ -370,6 +371,16 @@ class MachinesTab(QtWidgets.QWidget):
         hint.setWordWrap(True)
         hint.setStyleSheet('color:#666;font-size:11px;')
         root.addWidget(hint)
+        # NukomfyMS：有 Farm 時說明 Farm 的算圖機不在這裡（N28）
+        from Nukomfy.farm import target as _farm_target
+        if _farm_target.farm_enabled():
+            farm_hint = QtWidgets.QLabel(
+                'Farm render nodes are not listed here: see Render Manager > Farm > '
+                'Render Nodes. This list is only for sending a job straight to one '
+                'machine, outside the Farm.')
+            farm_hint.setWordWrap(True)
+            farm_hint.setStyleSheet('color:#e0a030;font-size:11px;')
+            root.insertWidget(0, farm_hint)
 
         # Restore saved column widths & persist on resize
         ui_state.restore_column_widths('machines_tab', self.table)
@@ -978,6 +989,16 @@ class MachinesTab(QtWidgets.QWidget):
         # the rest of the plugin's inline warnings (`make_warning_banner`).
         # The admin password gate stays clean - the warning belongs to
         # the *decision* moment, not to the credential moment.
+        # NukomfyMS：Farm 的 Worker 管的機器，重啟改在 Render Nodes 做（N24）
+        from Nukomfy.farm.compat import suite_farm_worker
+        fw = suite_farm_worker(m.url)
+        if fw:
+            self._rich_msgbox(
+                QtWidgets.QMessageBox.Information,
+                f'<b>{m.name}</b> is a Farm render node (<b>{fw}</b>).<br>'
+                f'Restart its ComfyUI from Render Manager &gt; Farm &gt; Render Nodes.').exec_()
+            return
+
         if not self._confirm_reboot(
                 m, unavailable=(probe.get('availability') == 'unavailable')):
             return

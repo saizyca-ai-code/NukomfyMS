@@ -1,4 +1,5 @@
 """Modal submit dialog: queue status, frame ranges, input cache, submit."""
+# Modified by NukomfyMS: 加入送出到 Farm（Dispatcher）的目標選項、分流與影格分段（docs/DESIGN.md §6、§9.1）
 
 import datetime
 import json
@@ -17,6 +18,9 @@ from Nukomfy.client.comfy_api import post_prompt
 from Nukomfy.core.identity import current_user, ws_session_id
 from Nukomfy.core.settings import settings
 from Nukomfy.utils.log_format import fmt_job, fmt_machine
+from Nukomfy.farm import target as _farm
+from Nukomfy.farm import chunks as _farm_chunks
+from Nukomfy.gui import farm_submit as _farm_submit
 from Nukomfy.gui.ui_state import ui_state, center_on_screen
 from Nukomfy.gui.icons import (icon_font, material_icon, set_press_icon,
                     REFRESH, PUBLISH,
@@ -306,6 +310,9 @@ def _find_my_in_flight_for_gizmo(machine_url, submitted_by, submitter_host,
     submit would wipe the Input Cache or output dir still in use by a
     previous job from the same gizmo + same workstation.
     """
+    if _farm.is_farm_url(machine_url):  # NukomfyMS：改查 Dispatcher（N18）
+        from Nukomfy.farm.compat import find_my_in_flight
+        return find_my_in_flight(submitted_by, submitter_host, nk_file, node_name)
     from Nukomfy.client.comfy_api import check_queue_status
     status = check_queue_status(machine_url)
     if status.get('error'):
@@ -470,6 +477,10 @@ def _cancel_in_flight_job(machine_url, job):
     jobs, `/queue` DELETE for pending. Both underlying helpers swallow
     errors, so this is best-effort fire-and-forget.
     """
+    if _farm.is_farm_url(machine_url):  # NukomfyMS：取消整個 Farm job
+        from Nukomfy.farm.compat import cancel_job
+        cancel_job(job)
+        return
     from Nukomfy.client.comfy_api import abort, delete_from_queue
     pid = job.get('prompt_id')
     if not pid:
@@ -602,7 +613,11 @@ def _stop_jobs_and_wait(parent, machine_url, jobs):
             while True:
                 if user_cancelled['flag']:
                     break
-                kind, item = fetch_job_status(machine_url, pid)
+                if _farm.is_farm_url(machine_url):  # NukomfyMS
+                    from Nukomfy.farm.compat import fetch_job_status as _farm_status
+                    kind, item = _farm_status(pid)
+                else:
+                    kind, item = fetch_job_status(machine_url, pid)
                 if kind == 'unreachable':
                     _log.warning(
                         'Machine %s unreachable while waiting on %s - '
@@ -851,6 +866,8 @@ class SubmitPanel(QtWidgets.QDialog):
         machines_inner.addWidget(self._machine_table)
 
         top_lay.addWidget(machines_grp)
+        # NukomfyMS：Farm 目標列（沒設定 Dispatcher 時不顯示）
+        _farm_submit.attach(self, top_lay, machines_grp)
 
         # ── Options group ─────────────────────────────────────────
         opts_grp = QtWidgets.QGroupBox('Options')
@@ -1827,6 +1844,8 @@ class SubmitPanel(QtWidgets.QDialog):
     # ------------------------------------------------------------------
     def _selected_machine_id(self):
         """Return the machine id of the selected radio button, or None."""
+        if _farm_submit.farm_selected(self):  # NukomfyMS
+            return _farm.FARM_MACHINE_ID
         btn = self._sel_group.checkedButton()
         if btn is None:
             return None
@@ -1905,8 +1924,17 @@ class SubmitPanel(QtWidgets.QDialog):
         # (otherwise fetch_object_info would return empty info
         # for every type and we'd falsely flag everything as "missing"),
         # then ask it which node types it supports.
-        m = machine_manager.get(mid)
-        if m is not None:
+        m = _farm_submit.target_machine(mid)  # NukomfyMS：Farm 用虛擬機器
+        if m is not None and _farm.is_farm_machine(m):
+            from Nukomfy.farm.compat import check_machine as _farm_check
+            reach = _farm_check(m)
+            if not reach.get('online'):
+                _farm_submit.warn_unreachable(self, reach)
+                return
+            if not reach.get('workers_online'):
+                _farm_submit.warn_no_nodes(self)
+                return
+        elif m is not None:
             from Nukomfy.client.machines import check_machine, apply_machine_info
             # Invalidate the manager availability cache so the pre-flight
             # probe sees the live Availability flag - without this a
@@ -1966,6 +1994,7 @@ class SubmitPanel(QtWidgets.QDialog):
             # live data even when the per-session info sweep has not reached
             # this machine yet (or it was offline during that sweep).
             apply_machine_info(m, reach)
+        if m is not None:
             try:
                 info_cache, missing = self._preflight_workflow_nodes(m)
             except Exception as e:
@@ -1974,7 +2003,9 @@ class SubmitPanel(QtWidgets.QDialog):
                 # issue. Re-probe and reflect the verified state: offline ->
                 # the row goes offline; still online -> it stays online (the
                 # error was workflow-side, not the host).
-                self._reflect_preflight_status(mid, check_machine(m))
+                if not _farm.is_farm_machine(m):
+                    from Nukomfy.client.machines import check_machine
+                    self._reflect_preflight_status(mid, check_machine(m))
                 from Nukomfy.utils.url_obfuscation import scrub_url_in_text
                 _dialogs.warn(
                     self, 'Compatibility check failed',
@@ -2052,7 +2083,7 @@ class SubmitPanel(QtWidgets.QDialog):
         return info_cache, missing
 
     def _submit_to(self, machine_id):
-        m = machine_manager.get(machine_id)
+        m = _farm_submit.target_machine(machine_id)  # NukomfyMS
         if not m:
             return
 
@@ -2310,6 +2341,10 @@ class SubmitPanel(QtWidgets.QDialog):
 
         # ── 3. Success ───────────────────────────────────────────
         self.accept()
+        farm_job = getattr(self, '_farm_job_result', None)
+        if farm_job is not None:  # NukomfyMS
+            _farm_submit.show_success_dialog(farm_job)
+            return
         _show_success_dialog(machine_id)
 
     # ------------------------------------------------------------------
@@ -2609,8 +2644,20 @@ class SubmitPanel(QtWidgets.QDialog):
         # failure after a successful POST must still advance them, or
         # the next submit would silently reuse an already-used seed.
         posts_ok = 0
+        # NukomfyMS：Farm 時先收集各 batch 的 prompt，迴圈後一次送出一個 Farm job
+        farm_batch = None
+        self._farm_job_result = None
+        if _farm.is_farm_machine(m):
+            farm_batch = _farm_submit.make_batch(
+                self, nk_path, node_name, extra.get('nfy_workflow_name', ''),
+                output_path_list, batch_count, submitted_by, submitter_host)
+        # NukomfyMS：影格分段（§6）。分段時每段一個 task，batch 一定是 1
+        chunk_list = None
+        if farm_batch is not None:
+            chunk_list, _reason = _farm_submit.chunk_plan(
+                self, input_ranges, output_params, batch_count)
         try:
-            for batch_idx in range(batch_count):
+            for batch_idx, chunk in _farm_chunks.iterations(batch_count, chunk_list):
                 submit_wf = copy.deepcopy(api_wf)
 
                 used_this_iter = apply_seed_control(
@@ -2630,6 +2677,12 @@ class SubmitPanel(QtWidgets.QDialog):
                     inject_output_params(submit_wf, output_params,
                                          per_output_starts, out_info, machine=m)
 
+                chunk_frames = (None, None)
+                if chunk is not None:  # NukomfyMS：套用這一段的輸入／輸出影格
+                    chunk_frames = _farm_chunks.apply(
+                        submit_wf, chunk, input_params,
+                        [fr for _p, fr in input_ranges], output_params, output_starts)
+
                 # Per-iteration output_ranges (shifted by batch_idx). For Range
                 # outputs end stays None - display resolves it from disk.
                 iter_entries = []
@@ -2640,6 +2693,11 @@ class SubmitPanel(QtWidgets.QDialog):
                         'end': (e['end'] + batch_idx) if e['end'] is not None else None,
                         'io_mode': e['io_mode'],
                     })
+                iter_input_entries = input_ranges_entries
+                if chunk is not None:  # NukomfyMS
+                    iter_entries = _farm_chunks.output_entries(iter_entries, chunk)
+                    iter_input_entries = _farm_chunks.input_entries(
+                        input_ranges_entries, chunk)
 
                 # Per-iteration output paths with resolved frame numbers (Single)
                 # or #### template left intact (Range - end unknown).
@@ -2822,8 +2880,8 @@ class SubmitPanel(QtWidgets.QDialog):
                 sent_at = datetime.datetime.now().isoformat(
                     timespec='microseconds')
                 iter_extra['nfy_sent_at'] = sent_at
-                if input_ranges_entries:
-                    iter_extra['nfy_input_ranges'] = input_ranges_entries
+                if iter_input_entries:
+                    iter_extra['nfy_input_ranges'] = iter_input_entries
                 if iter_entries:
                     iter_extra['nfy_output_ranges'] = iter_entries
                     # Also expose as nfy_frame_range so the parser's lookup
@@ -2875,10 +2933,14 @@ class SubmitPanel(QtWidgets.QDialog):
                 committed = False
                 try:
                     try:
-                        resp = post_prompt(m.url, submit_wf,
-                                           client_id=ws_session_id(),
-                                           extra_data=iter_extra or None,
-                                           prompt_id=prompt_id)
+                        if farm_batch is not None:  # NukomfyMS
+                            resp = farm_batch.add(submit_wf, iter_extra, prompt_id,
+                                                  *chunk_frames)
+                        else:
+                            resp = post_prompt(m.url, submit_wf,
+                                               client_id=ws_session_id(),
+                                               extra_data=iter_extra or None,
+                                               prompt_id=prompt_id)
                     except Exception as e:
                         _log.error(
                             'Submit failed for %s to %s: %s',
@@ -2930,7 +2992,7 @@ class SubmitPanel(QtWidgets.QDialog):
                         output_paths=iter_output_paths,
                         batch_count=batch_count,
                         seeds_used=seeds_used_labeled or None,
-                        input_ranges=input_ranges_entries or None,
+                        input_ranges=iter_input_entries or None,
                         batch_index=batch_idx + 1,
                         nfy_job_id=nfy_job_id,
                         nfy_submitted_by=submitted_by,
@@ -2954,8 +3016,20 @@ class SubmitPanel(QtWidgets.QDialog):
                                 'Input cache in-use rollback failed for %s',
                                 fmt_job(prompt_id))
 
+            if farm_batch is not None:  # NukomfyMS：送出 Farm job
+                from Nukomfy.farm.compat import finalize_and_submit
+                self._farm_job_result = finalize_and_submit(farm_batch)
+        except BaseException:
+            # NukomfyMS：Farm job 沒送成 -> 本機紀錄與快取 in-use 標記撤回，seed 不前進
+            if farm_batch is not None and self._farm_job_result is None:
+                from Nukomfy.farm.compat import rollback_local
+                rollback_local(farm_batch.prompt_ids)
+                posts_ok = 0
+            raise
         finally:
-            self._advance_seed_knobs(base_seeds, last_used_seeds, posts_ok)
+            # NukomfyMS：分段時 posts_ok 是段數，seed 只照 batch 數前進
+            self._advance_seed_knobs(base_seeds, last_used_seeds,
+                                     min(posts_ok, batch_count))
 
     def _advance_seed_knobs(self, base_seeds, last_used_seeds, posts_ok):
         """Write the NEXT seed into each seed knob after queueing.
@@ -3020,6 +3094,7 @@ class SubmitPanel(QtWidgets.QDialog):
                     'may reuse the same seed', kn)
 
     def closeEvent(self, event):
+        _farm_submit.detach(self)  # NukomfyMS
         self._save_layout_state()
         self._stop_auto_timer()
         self._status_worker = stop_worker(self._status_worker)
@@ -3027,6 +3102,7 @@ class SubmitPanel(QtWidgets.QDialog):
         super().closeEvent(event)
 
     def done(self, result):
+        _farm_submit.detach(self)  # NukomfyMS
         self._save_layout_state()
         self._stop_auto_timer()
         self._status_worker = stop_worker(self._status_worker)

@@ -6,6 +6,7 @@ parse + enrich in background.
 
 Internal module - public API surfaced via add_workflow.py.
 """
+# Modified by NukomfyMS: Farm（Dispatcher）也當成節點資訊來源，Machines 清單空著也能新增 workflow
 
 import json
 import logging
@@ -843,7 +844,10 @@ def _find_online_servers():
     from Nukomfy.client.machines import machine_manager
 
     machines = list(machine_manager.enabled_machines)
-    if not machines:
+    # NukomfyMS：有設定 Farm 時，Dispatcher 合併的節點資訊也當成一台
+    from Nukomfy.farm import compat as _farm_compat, target as _farm_target
+    use_farm = _farm_target.farm_enabled()
+    if not machines and not use_farm:
         return [], lambda: []
 
     def _check(m):
@@ -859,8 +863,10 @@ def _find_online_servers():
                 except Exception: pass
             return None
 
-    pool = ThreadPoolExecutor(max_workers=len(machines))
+    pool = ThreadPoolExecutor(max_workers=len(machines) + (1 if use_farm else 0))
     pending = {pool.submit(_check, m) for m in machines}
+    if use_farm:
+        pending.add(pool.submit(lambda: _farm_compat.object_info_source() or None))
     fast_urls = []
     grace_deadline = None
 
@@ -2667,7 +2673,14 @@ class _ParamWorker(QtCore.QThread):
             return
         if not fast_urls:
             from Nukomfy.client.machines import machine_manager
-            if not machine_manager.enabled_machines:
+            from Nukomfy.farm import target as _farm_target
+            if _farm_target.farm_enabled():
+                # NukomfyMS：有 Farm 時說明兩個來源都沒有
+                self.finished.emit(False, None,
+                    'No ComfyUI machine is available to read node info.\n\n'
+                    'No Farm render node is online, and no machine in\n'
+                    'Settings 2192 Machines is running.', [], [])
+            elif not machine_manager.enabled_machines:
                 self.finished.emit(False, None,
                     'No machines configured.\n\n'
                     'Add at least one ComfyUI machine in\n'

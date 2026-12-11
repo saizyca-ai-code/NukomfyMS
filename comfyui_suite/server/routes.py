@@ -4,6 +4,7 @@ Discovery endpoints (ping, availability, activity config) are reachable
 without auth. Admin endpoints require an admin password (see
 server/auth.py).
 """
+# Modified by NukomfyMS: Worker 管理的機器上，可用狀態與重啟交給 Dispatcher（docs/DESIGN.md N24）
 from __future__ import annotations
 
 import getpass
@@ -29,7 +30,7 @@ try:
 except ImportError:  # pragma: no cover - module imported outside ComfyUI
     PromptServer = None  # type: ignore[assignment]
 
-from . import activity, auth, integrity
+from . import activity, auth, farm, integrity
 from ..version import __version__
 
 
@@ -222,6 +223,12 @@ def _require_admin(action, user, ip, password):
     return None
 
 
+def _farm_managed_response() -> web.Response:
+    """NukomfyMS：Farm 管理的機器拒絕可用狀態與重啟（409）。"""
+    return web.json_response(
+        {"ok": False, "reason": farm.REASON, "message": farm.MESSAGE}, status=409)
+
+
 def register_routes() -> None:
     """Attach handlers to the running PromptServer instance.
 
@@ -268,7 +275,8 @@ def register_routes() -> None:
             "version": __version__,
             "has_password": stored is not None,
             "password_changed_at": password_changed_at,
-            "availability": state.availability(),
+            "availability": "available" if farm.managed() else state.availability(),
+            "farm_worker": farm.worker_name(),
             "has_persistent_history": True,
             "history_schema_version": job_history_db._SCHEMA_VERSION,
             "history_enabled": history_enabled,
@@ -281,6 +289,8 @@ def register_routes() -> None:
     @routes.get("/nukomfy/availability")
     async def _availability(request: web.Request) -> web.Response:
         from . import state
+        if farm.managed():  # NukomfyMS：排程由 Dispatcher 決定，這裡一律可用
+            return web.json_response({**state.load_state(), "availability": "available"})
         return web.json_response(state.load_state())
 
     @routes.get("/nukomfy/progress")
@@ -447,6 +457,9 @@ def register_routes() -> None:
         import asyncio
         from . import reboot as reboot_module
 
+        if farm.managed():  # NukomfyMS
+            return _farm_managed_response()
+
         body = await _read_json_body(request)
         password = body.get("password")
         user = _resolve_user(request)
@@ -604,6 +617,9 @@ def register_routes() -> None:
     @routes.post("/nukomfy/availability/set")
     async def _availability_set(request: web.Request) -> web.Response:
         from . import state
+
+        if farm.managed():  # NukomfyMS
+            return _farm_managed_response()
 
         body = await _read_json_body(request)
         password = body.get("password")

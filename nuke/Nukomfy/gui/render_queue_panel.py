@@ -2,6 +2,7 @@
 
 Accessible from the toolbar menu and after a successful submit.
 """
+# Modified by NukomfyMS: 加入 Farm 佇列分頁（docs/DESIGN.md §9.2）
 
 import datetime as _datetime
 import logging
@@ -1947,6 +1948,8 @@ class RenderQueuePanel(QtWidgets.QDialog):
         _instance = None
 
     def _stop_workers(self):
+        from Nukomfy.gui import farm_queue  # NukomfyMS
+        farm_queue.detach(self)
         if self._auto_refresh is not None:
             self._auto_refresh.stop()
         self._worker = stop_worker(self._worker)
@@ -2101,6 +2104,10 @@ class RenderQueuePanel(QtWidgets.QDialog):
         # --- Tab 2: My Jobs ---
         self._my_jobs_widget = _MyJobsWidget(panel=self)
         self._main_tabs.addTab(self._my_jobs_widget, 'My Jobs')
+
+        # NukomfyMS：Farm 佇列（沒設定 Dispatcher 時不顯示）
+        from Nukomfy.gui import farm_queue
+        farm_queue.attach(self, self._main_tabs)
 
         # AutoRefreshTimer - drives the countdown on BOTH Update All
         # buttons (Machines toolbar + MyJobs toolbar).
@@ -2385,6 +2392,9 @@ class RenderQueuePanel(QtWidgets.QDialog):
         self._pending_expand_id = None
         if not mid:
             return
+        from Nukomfy.gui import farm_queue  # NukomfyMS：Farm 送出後切到 Farm 分頁
+        if farm_queue.focus(self, mid):
+            return
         row = self._row_for_machine(mid)
         if row < 0:
             return
@@ -2404,6 +2414,9 @@ class RenderQueuePanel(QtWidgets.QDialog):
         collapse the current expansion and open the target.
         """
         if not machine_id:
+            return
+        from Nukomfy.gui import farm_queue  # NukomfyMS
+        if farm_queue.focus(self, machine_id):
             return
         if self._expanded_id == machine_id:
             row = self._row_for_machine(machine_id)
